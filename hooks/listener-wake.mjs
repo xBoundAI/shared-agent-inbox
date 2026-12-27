@@ -4,8 +4,11 @@
 // Runs OUTSIDE the agent, so an idle agent costs nothing until there is mail.
 // Each tick it does a cheap GET of the agent's unread inbox:
 //   - no unread mail: stay quiet, and slow down (backoff) up to a ceiling.
-//   - unread mail: wake the agent once by running WAKE_COMMAND, then go back
+//   - new unread mail: wake the agent once by running WAKE_COMMAND, then go back
 //     to the base interval.
+//   - mail it was already woken for: stay quiet, and remind it every
+//     REMIND_MINUTES. One unfinished message must not use up the wakes that new
+//     mail needs. A wake that fails is tried again.
 //
 // Why a timer at all, when webhooks exist: a webhook can be missed, and some
 // agents (a coding session on a laptop) have no inbound HTTP at all. The timer
@@ -25,6 +28,7 @@
 //   0   no unread mail
 //   10  unread mail, agent woken
 //   3   unread mail, breaker open, not woken
+//   5   unread mail, but the agent was already woken for it
 //   4   fail closed: could not read the inbox
 //
 // Env:
@@ -38,6 +42,7 @@
 //   MAX_POLL_SECONDS       backoff ceiling, default 300
 //   MAX_WAKES_PER_WINDOW   default 6
 //   WINDOW_MINUTES         default 60
+//   REMIND_MINUTES         wake again for mail still unhandled after this long, default 30
 //   STATE_FILE             default .data/listener-<agent>.json
 //   WAKE_TIMEOUT_MS        kill a WAKE_COMMAND that runs longer than this, default 120000
 
@@ -51,10 +56,11 @@ export function loadState(file) {
   try {
     if (file && existsSync(file)) {
       const s = JSON.parse(readFileSync(file, 'utf8'));
-      return { wakes: Array.isArray(s.wakes) ? s.wakes : [], lastIds: Array.isArray(s.lastIds) ? s.lastIds : [] };
+      const seen = s.seen && typeof s.seen === 'object' && !Array.isArray(s.seen) ? s.seen : {};
+      return { wakes: Array.isArray(s.wakes) ? s.wakes : [], seen };
     }
   } catch { /* unreadable state starts fresh: at worst one extra wake, never a loop */ }
-  return { wakes: [], lastIds: [] };
+  return { wakes: [], seen: {} };
 }
 
 export function saveState(file, state) {
@@ -77,9 +83,12 @@ export function wakesInWindow(state, now, windowMs) {
  * Decide what one check should do.
  * unread: array of messages, or null when the read failed.
  */
-export function decide({ unread, state, now, windowMs, maxWakes }) {
+export function decide({ unread, state, now, windowMs, maxWakes, remindMs = 30 * 60_000 }) {
   if (unread === null) return { action: 'fail_closed', reason: 'could not read the inbox' };
   if (unread.length === 0) return { action: 'quiet' };
+  // state.seen maps a message id to when the agent was last woken for it.
+  const due = unread.some((m) => !(now - (state.seen?.[m.id] ?? -Infinity) < remindMs));
+  if (!due) return { action: 'waiting', reason: 'already woken for this mail' };
   const recent = wakesInWindow(state, now, windowMs);
   if (recent.length >= maxWakes) {
     return { action: 'breaker_open', reason: `${recent.length} wakes in the last window, cap is ${maxWakes}` };
@@ -89,7 +98,10 @@ export function decide({ unread, state, now, windowMs, maxWakes }) {
 
 async function fetchUnread(url, agent, token) {
   try {
-    const res = await fetch(url, {
+    // Oldest first, so ask for the largest page: new mail must not hide behind old.
+    const page = new URL(url);
+    page.searchParams.set('limit', '200');
+    const res = await fetch(page, {
       headers: { authorization: `Bearer ${token}`, 'x-agent': agent },
       signal: AbortSignal.timeout(15000),
     });
@@ -129,15 +141,22 @@ function wake(command, agent, unread, timeoutMs = 120000) {
 export async function checkOnce(cfg, state) {
   const unread = await fetchUnread(cfg.url, cfg.agent, cfg.token);
   const now = Date.now();
-  const d = decide({ unread, state, now, windowMs: cfg.windowMs, maxWakes: cfg.maxWakes });
+  const d = decide({ unread, state, now, windowMs: cfg.windowMs, maxWakes: cfg.maxWakes, remindMs: cfg.remindMs });
+  // Forget handled mail, so the state file does not grow.
+  if (unread) {
+    const ids = new Set(unread.map((m) => m.id));
+    state.seen = Object.fromEntries(Object.entries(state.seen ?? {}).filter(([id]) => ids.has(id)));
+  }
   if (d.action === 'wake') {
     // Record the wake BEFORE running it, and persist that count before the command starts.
     // A wake nobody counted is how a loop hides, and a crash mid-wake must not lose the count.
     state.wakes = [...wakesInWindow(state, now, cfg.windowMs), now];
     saveState(cfg.stateFile, state);
     const ok = wake(cfg.command, cfg.agent, unread, cfg.wakeTimeoutMs);
+    if (ok) for (const m of unread) state.seen[m.id] = now;
     return { ...d, ok, unread: unread.length, code: 10 };
   }
+  if (d.action === 'waiting') return { ...d, unread: unread.length, code: 5 };
   if (d.action === 'breaker_open') {
     console.error(`[${cfg.agent}] circuit breaker open: ${d.reason}. ${unread.length} unread left for a person to look at.`);
     return { ...d, unread: unread.length, code: 3 };
@@ -162,6 +181,7 @@ function config(env) {
     process.exit(4);
   }
   const wakeTimeoutMs = Number(env.WAKE_TIMEOUT_MS ?? 120000);
+  const remindMs = Number(env.REMIND_MINUTES ?? 30) * 60_000;
   return {
     url: env.INBOX_URL ?? 'http://127.0.0.1:8787/agent-inbox',
     agent,
@@ -171,6 +191,7 @@ function config(env) {
     max: Number(env.MAX_POLL_SECONDS ?? 300) * 1000,
     maxWakes: Number(env.MAX_WAKES_PER_WINDOW ?? 6),
     windowMs: Number(env.WINDOW_MINUTES ?? 60) * 60_000,
+    remindMs: Number.isFinite(remindMs) && remindMs > 0 ? remindMs : 30 * 60_000,
     stateFile: resolve(env.STATE_FILE ?? `.data/listener-${agent}.json`),
     wakeTimeoutMs: Number.isFinite(wakeTimeoutMs) && wakeTimeoutMs > 0 ? wakeTimeoutMs : 120000,
   };
@@ -203,7 +224,7 @@ async function main() {
   while (!stopped) {
     const r = await checkOnce(cfg, state);
     saveState(cfg.stateFile, state);
-    delay = nextDelay(delay, { base: cfg.base, max: cfg.max, quiet: r.action === 'quiet' });
+    delay = nextDelay(delay, { base: cfg.base, max: cfg.max, quiet: r.action === 'quiet' || r.action === 'waiting' });
     if (stopped) break;
     await sleep(delay);
   }

@@ -18,6 +18,7 @@
 //   AGENT_TOKEN_<NAME> token for one agent, overrides the map
 //   MAX_THREAD_DEPTH   refuse a reply that would push a thread past this depth, default 8
 //   SEND_RATE_PER_MIN  sends allowed per agent per minute, default 30
+//   AGENT_WEBHOOK_<NAME>  optional URL to ping when a priority message lands for <NAME>
 
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
@@ -26,7 +27,7 @@ import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   BODY_MAX, DEFAULT_LIMIT, MAX_ACK_IDS, MAX_LIMIT, SEND_FIELDS, SUBJECT_MAX, UUID_RE,
-  authenticate, depthOf, loadTokens, publicMessage, unknownFields,
+  authenticate, depthOf, loadTokens, normalizeBody, publicMessage, replyRefusal, unknownFields, webhookUrlAllowed,
 } from './inbox-core.mjs';
 
 /** A positive finite number from the environment, or the default when missing or invalid. */
@@ -66,6 +67,28 @@ function readBody(req, limit = 64 * 1024) {
     req.on('end', () => ok(Buffer.concat(chunks).toString('utf8')));
     req.on('error', fail);
   });
+}
+
+/** Ping the recipient's webhook for a priority message. The ping carries no subject or body. */
+async function wakeRecipient(env, to, messageId, threadId) {
+  const url = env[`AGENT_WEBHOOK_${to.toUpperCase().replace(/-/g, '_')}`];
+  if (!url) return 'no_webhook';
+  if (!webhookUrlAllowed(url)) {
+    console.error(`agent-inbox: AGENT_WEBHOOK for ${to} must be https (http only for localhost)`);
+    return 'bad_webhook_url';
+  }
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agent: to, message_id: messageId, thread_id: threadId, priority: true, at: new Date().toISOString() }),
+      signal: AbortSignal.timeout(5000),
+    });
+    await res.body?.cancel().catch(() => {});
+    return res.ok ? 'sent' : `failed_${res.status}`;
+  } catch {
+    return 'failed';
+  }
 }
 
 function openStore(file) {
@@ -123,10 +146,12 @@ export function createInboxServer(options = {}) {
         const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(Math.trunc(limitRaw), 1), MAX_LIMIT) : DEFAULT_LIMIT;
         const since = url.searchParams.get('since');
         if (since && Number.isNaN(Date.parse(since))) { json(res, 400, { ok: false, error: 'since must be an ISO timestamp' }); return; }
-        const includeAcked = url.searchParams.get('include_acked') === '1';
+        // include_sent=1 adds your own sent messages, so you can see a whole thread. It implies history.
+        const includeSent = url.searchParams.get('include_sent') === '1';
+        const includeAcked = includeSent || url.searchParams.get('include_acked') === '1';
         const thread = url.searchParams.get('thread_id');
 
-        let rows = store.all().filter((m) => m.to_agent === agent && m.from_agent !== agent);
+        let rows = store.all().filter((m) => m.to_agent === agent || (includeSent && m.from_agent === agent));
         if (!includeAcked) rows = rows.filter((m) => !m.acked_at);
         if (since) rows = rows.filter((m) => Date.parse(m.created_at) > Date.parse(since));
         if (thread) rows = rows.filter((m) => m.thread_id === thread);
@@ -240,11 +265,24 @@ export function createInboxServer(options = {}) {
           json(res, 403, { ok: false, error: 'you can only reply to a message you sent or received', reason: 'not_in_thread' });
           return;
         }
+        const refusal = replyRefusal(parent, agent);
+        if (refusal) { json(res, 409, { ok: false, ...refusal }); return; }
         const depth = depthOf(store.all(), parent.id);
         if (depth + 1 > maxDepth) {
           json(res, 409, { ok: false, error: `thread depth limit reached (${maxDepth}). Stop replying and hand this thread to a person.`, reason: 'thread_too_deep', depth });
           return;
         }
+      }
+
+      // Duplicate: the same words to the same agent, already in this thread, or as a
+      // new thread while the first copy is still waiting to be handled.
+      const text = normalizeBody(body);
+      const dup = store.all().find((m) =>
+        m.from_agent === agent && m.to_agent === to && normalizeBody(m.body) === text &&
+        (parent ? m.thread_id === parent.thread_id : !m.in_reply_to && !m.acked_at));
+      if (dup) {
+        json(res, 409, { ok: false, error: `already sent to ${to}, and not sent again`, reason: 'duplicate', duplicate_of: dup.id });
+        return;
       }
 
       // Rate limit per sender.
@@ -275,7 +313,9 @@ export function createInboxServer(options = {}) {
       };
       store.all().push(msg);
       store.save();
-      json(res, 201, { ok: true, agent, id: msg.id, thread_id: msg.thread_id, to_agent: to, created_at: msg.created_at });
+      // A failed wake never fails the send: the message is stored, and the timer failsafe picks it up.
+      const wake = priority ? await wakeRecipient(env, to, msg.id, msg.thread_id) : 'not_priority';
+      json(res, 201, { ok: true, agent, id: msg.id, thread_id: msg.thread_id, to_agent: to, created_at: msg.created_at, wake });
     } catch (e) {
       json(res, 500, { ok: false, error: 'server error' });
     }

@@ -1,8 +1,15 @@
 #!/usr/bin/env node
 // Anti-loop guard: decide whether an agent should send a message at all.
 //
-// Put this in front of every send your agent makes. It says no when a reply
-// would keep a loop going:
+// The server already refuses rules 1, 2, 3, 4 and 6 for everyone. This check adds
+// the single-turn cap, which only the caller can count, a tighter depth limit, and
+// a reason before anything is sent.
+//
+// Pass the WHOLE thread, your own sent messages included:
+//   GET /agent-inbox?thread_id=<id>&include_sent=1
+// Without them the depth and duplicate checks count too little.
+//
+// It says no when a reply would keep a loop going:
 //   1. Never reply to an FYI. An FYI is acked, not answered.
 //   2. Never reply to an ack or a closure ("done", "acked", "thanks", "got it").
 //      Acks are not messages at all: POST /ack writes no message, so there is
@@ -24,13 +31,12 @@
 
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
+import { isClosingBody } from '../server/inbox-core.mjs';
 
 export const DEFAULTS = {
   maxThreadDepth: 6,
   maxSendsPerTurn: 1,
 };
-
-const CLOSURE_RE = /^(ack(ed|nowledged)?|done|thanks|thank you|thx|got it|noted|received|ok|okay|roger|sounds good|will do|no action needed)\b[\s.!,]*(\b(ack(ed|nowledged)?|done|thanks|thank you|thx|got it|noted|received)\b[\s.!,]*)*$/i;
 
 export function normalizeBody(s) {
   return String(s ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -45,9 +51,8 @@ export function isClosure(m) {
   if (!m) return false;
   if (m.kind === 'ack' || m.kind === 'closure') return true;
   const subject = String(m.subject ?? '').trim();
-  const body = String(m.body ?? '').trim();
   if (/^(ack|acked|done|closed|resolved)\b/i.test(subject)) return true;
-  return body.length <= 40 && CLOSURE_RE.test(body);
+  return isClosingBody(m.body);
 }
 
 /** Depth the draft would have: a root is 1, a reply is one more than its parent. */

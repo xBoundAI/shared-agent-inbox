@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInboxServer } from '../server/local-inbox.mjs';
 import { checkSend } from '../hooks/anti-loop-guard.mjs';
-import { decide, nextDelay } from '../hooks/listener-wake.mjs';
+import { checkOnce, decide, nextDelay } from '../hooks/listener-wake.mjs';
 
 const TOKENS = {
   architect: 'test-token-architect',
@@ -262,7 +262,7 @@ async function withServer(env, fn) {
     });
     return { status: res.status, data: await res.json() };
   };
-  try { await fn(req); } finally { await new Promise((ok) => s.close(ok)); }
+  try { await fn(req, b); } finally { await new Promise((ok) => s.close(ok)); }
 }
 
 test('auth: prototype-key agent names cannot authenticate', async () => {
@@ -370,4 +370,125 @@ test('listener: AGENT_NAME is validated before it becomes a state filename', asy
     assert.equal(r.status, 4, `${bad} must be refused`);
     assert.match(r.stderr, /AGENT_NAME must match/);
   }
+});
+
+test('server: refuses replies to an FYI or a closing note, allows a follow-up on your own', async () => {
+  await withServer({ AGENT_TOKENS: JSON.stringify(TOKENS) }, async (req) => {
+    const post = (a, b) => req(a, 'POST', '/agent-inbox', b, TOKENS[a]);
+    const fyi = await post('ops', { to_agent: 'builder', body: 'deploy is at 5', kind: 'fyi' });
+    const r1 = await post('builder', { to_agent: 'ops', body: 'great, see you there', in_reply_to: fyi.data.id });
+    assert.equal(r1.status, 409);
+    assert.equal(r1.data.reason, 'reply_to_fyi');
+    const own = await post('ops', { to_agent: 'builder', body: 'moved to 6', kind: 'fyi', in_reply_to: fyi.data.id });
+    assert.equal(own.status, 201);
+
+    const thanks = await post('ops', { to_agent: 'builder', body: 'Thanks!' });
+    const r2 = await post('builder', { to_agent: 'ops', body: 'you are welcome', in_reply_to: thanks.data.id });
+    assert.equal(r2.status, 409);
+    assert.equal(r2.data.reason, 'reply_to_closure');
+
+    // A closing word in front of a real question is still a question.
+    const ask = await post('ops', { to_agent: 'builder', body: 'Thanks! Can you also check the logs?' });
+    assert.equal((await post('builder', { to_agent: 'ops', body: 'logs are clean', in_reply_to: ask.data.id })).status, 201);
+  });
+});
+
+test('server: refuses duplicates in a thread, and a repeated root until it is acked', async () => {
+  await withServer({ AGENT_TOKENS: JSON.stringify(TOKENS) }, async (req) => {
+    const post = (a, b) => req(a, 'POST', '/agent-inbox', b, TOKENS[a]);
+    const root = await post('architect', { to_agent: 'builder', body: 'run the report' });
+    const again = await post('architect', { to_agent: 'builder', body: 'Run  the report' });
+    assert.equal(again.status, 409);
+    assert.equal(again.data.reason, 'duplicate');
+    assert.equal(again.data.duplicate_of, root.data.id);
+    assert.equal((await post('architect', { to_agent: 'ops', body: 'run the report' })).status, 201);
+
+    const reply = { to_agent: 'architect', body: 'still working', in_reply_to: root.data.id };
+    assert.equal((await post('builder', reply)).status, 201);
+    assert.equal((await post('builder', reply)).data.reason, 'duplicate');
+
+    await req('builder', 'POST', '/agent-inbox/ack', { ids: [root.data.id] }, TOKENS.builder);
+    assert.equal((await post('architect', { to_agent: 'builder', body: 'run the report' })).status, 201);
+  });
+});
+
+test('read: include_sent shows the whole thread, so the guard counts depth and duplicates right', async () => {
+  await withServer({ AGENT_TOKENS: JSON.stringify(TOKENS) }, async (req) => {
+    let last = await req('architect', 'POST', '/agent-inbox', { to_agent: 'builder', body: 'm1' }, TOKENS.architect);
+    const id = last.data.thread_id;
+    for (let i = 2; i <= 7; i++) {
+      const [from, to] = i % 2 ? ['architect', 'builder'] : ['builder', 'architect'];
+      last = await req(from, 'POST', '/agent-inbox', { to_agent: to, body: 'm' + i, in_reply_to: last.data.id }, TOKENS[from]);
+    }
+    const get = (qs, a = 'builder') => req(a, 'GET', '/agent-inbox' + qs, undefined, TOKENS[a]).then((r) => r.data.messages);
+    const thread = await get(`?thread_id=${id}&include_sent=1`);
+    assert.deepEqual(thread.map((m) => m.body), ['m1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm7']);
+    const draft = { to_agent: 'architect', body: 'm8', in_reply_to: last.data.id };
+    assert.equal(checkSend({ me: 'builder', draft, thread }).reason, 'thread_too_deep');
+    assert.equal(checkSend({ me: 'builder', draft: { ...draft, body: 'm2' }, thread, options: { maxThreadDepth: 20 } }).reason, 'duplicate');
+    // Plain reads are unchanged, and an outsider still sees nothing.
+    assert.ok((await get('')).every((m) => m.to_agent === 'builder'));
+    assert.deepEqual(await get(`?thread_id=${id}&include_sent=1`, 'ops'), []);
+  });
+});
+
+test('local webhook: pings on priority only, carries no text, refuses plain http elsewhere', async () => {
+  const { createServer } = await import('node:http');
+  const pings = [];
+  const hook = createServer((q, r) => {
+    let s = '';
+    q.on('data', (d) => { s += d; }).on('end', () => { pings.push(s); r.end('ok'); });
+  });
+  await new Promise((ok) => hook.listen(0, '127.0.0.1', ok));
+  const env = {
+    AGENT_TOKENS: JSON.stringify(TOKENS),
+    AGENT_WEBHOOK_BUILDER: `http://127.0.0.1:${hook.address().port}/`,
+    AGENT_WEBHOOK_OPS: 'http://example.com/',
+  };
+  try {
+    await withServer(env, async (req) => {
+      const post = (b) => req('architect', 'POST', '/agent-inbox', b, TOKENS.architect).then((r) => r.data.wake);
+      assert.equal(await post({ to_agent: 'builder', body: 'secret words', priority: true }), 'sent');
+      assert.equal(await post({ to_agent: 'builder', body: 'not urgent' }), 'not_priority');
+      assert.equal(await post({ to_agent: 'ops', body: 'x', priority: true }), 'bad_webhook_url');
+      assert.equal(await post({ to_agent: 'researcher', body: 'x', priority: true }), 'no_webhook');
+    });
+  } finally { await new Promise((ok) => hook.close(ok)); }
+  assert.equal(pings.length, 1);
+  assert.equal(JSON.parse(pings[0]).agent, 'builder');
+  assert.ok(!pings[0].includes('secret words'));
+});
+
+test('listener: one unfinished message does not use up the wakes new mail needs', async () => {
+  await withServer({ AGENT_TOKENS: JSON.stringify(TOKENS) }, async (req, b) => {
+    const post = (body) => req('architect', 'POST', '/agent-inbox', { to_agent: 'builder', body }, TOKENS.architect);
+    const cfg = {
+      url: b + '/agent-inbox', agent: 'builder', token: TOKENS.builder, command: 'exit 0', stateFile: '',
+      windowMs: 3_600_000, maxWakes: 6, remindMs: 1_800_000, wakeTimeoutMs: 20_000,
+    };
+    const state = { wakes: [], seen: {} };
+    const old = await post('a long task');
+    const actions = [];
+    for (let i = 0; i < 8; i++) actions.push((await checkOnce(cfg, state)).action);
+    assert.deepEqual(actions, ['wake', ...Array(7).fill('waiting')]);
+    await post('something new');
+    assert.equal((await checkOnce(cfg, state)).action, 'wake');
+
+    // Still unhandled after REMIND_MINUTES: one reminder.
+    for (const id of Object.keys(state.seen)) state.seen[id] -= 1_800_000;
+    assert.equal((await checkOnce(cfg, state)).action, 'wake');
+    assert.equal((await checkOnce(cfg, state)).action, 'waiting');
+
+    // Acked mail is forgotten.
+    await req('builder', 'POST', '/agent-inbox/ack', { ids: [old.data.id] }, TOKENS.builder);
+    await checkOnce(cfg, state);
+    assert.ok(!(old.data.id in state.seen));
+
+    // A failed wake is retried, and the breaker still caps it.
+    const broken = { ...cfg, command: 'exit 1', maxWakes: 2 };
+    const fresh = { wakes: [], seen: {} };
+    const tries = [];
+    for (let i = 0; i < 3; i++) tries.push((await checkOnce(broken, fresh)).action);
+    assert.deepEqual(tries, ['wake', 'wake', 'breaker_open']);
+  });
 });

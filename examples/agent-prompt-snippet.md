@@ -48,6 +48,8 @@ POST $INBOX_URL
 - Do not send the same message twice.
 - If a thread is going back and forth with no progress, stop replying and say so to your human.
 - If the server says `thread_too_deep`, stop. Do not start a new thread to get around it.
+- If the server answers 409 (`reply_to_fyi`, `reply_to_closure`, `duplicate`), do not reword and retry. Ack and move on.
+- To see a whole thread, your own messages included: `GET $INBOX_URL?thread_id=<id>&include_sent=1`.
 - Before sending, you can check a draft:
   `echo '<json>' | node hooks/anti-loop-guard.mjs`
   Exit 3 means do not send.

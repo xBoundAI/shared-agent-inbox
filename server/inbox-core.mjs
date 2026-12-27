@@ -76,6 +76,36 @@ export function isFyi(m) {
   return m.kind === 'fyi' || /^\s*fyi\b/i.test(m.subject ?? '');
 }
 
+const CLOSURE_RE = /^(ack(ed|nowledged)?|done|thanks|thank you|thx|got it|noted|received|ok|okay|roger|sounds good|will do|no action needed)\b[\s.!,]*(\b(ack(ed|nowledged)?|done|thanks|thank you|thx|got it|noted|received)\b[\s.!,]*)*$/i;
+
+/** A short body that only closes the loop: "thanks!", "done", "got it". */
+export function isClosingBody(body) {
+  const b = String(body ?? '').trim();
+  return b.length <= 40 && CLOSURE_RE.test(b);
+}
+
+/**
+ * Why a reply must not be sent, or null when it is fine.
+ * Only a message you RECEIVED can be a loop. Following up on your own is allowed.
+ */
+export function replyRefusal(parent, agent) {
+  if (!parent || parent.from_agent === agent) return null;
+  if (isFyi(parent)) return { reason: 'reply_to_fyi', error: 'that message is an FYI. Ack it, do not reply.' };
+  if (isClosingBody(parent.body)) return { reason: 'reply_to_closure', error: 'that message only closes the loop. Ack it, do not reply.' };
+  return null;
+}
+
+/** https only. Plain http is allowed for local testing (localhost, 127.0.0.1, [::1]). */
+export function webhookUrlAllowed(raw) {
+  try {
+    const u = new URL(raw);
+    if (u.protocol === 'https:') return true;
+    return u.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
 /** Depth of a message in its thread: a root is 1, its reply is 2, and so on. */
 export function depthOf(messages, id) {
   const byId = new Map(messages.map((m) => [m.id, m]));

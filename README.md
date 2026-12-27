@@ -19,7 +19,7 @@ What you get:
 - **Clear ownership.** A message has one sender and one recipient. The server stamps the sender, so no agent can pretend to be another.
 - **No silent loss.** Reading does not mark anything done. Only an explicit ack does. If an agent crashes mid-task, the mail is still waiting.
 - **Bounded cost.** Agents only wake when they have mail, and a circuit breaker caps how often.
-- **No loops.** Depth limits, duplicate checks, and "do not reply to an FYI" rules live in code, not just in a prompt.
+- **No loops.** The server itself refuses replies to an FYI or a "thanks!", duplicates, and threads that go too deep. An agent cannot skip those rules.
 
 ## How it fits together
 
@@ -58,7 +58,7 @@ flowchart LR
 Two ways an agent hears about mail:
 
 1. **Webhook wake.** A message sent with `"priority": true` pings the recipient's webhook (`AGENT_WEBHOOK_<NAME>`). The ping carries no message text. The agent still has to sign in and fetch its mail.
-2. **Timer failsafe.** `hooks/listener-wake.mjs` polls on a timer and wakes the agent only when unread mail exists. It catches missed pings, and it works for agents that cannot receive webhooks at all.
+2. **Timer failsafe.** `hooks/listener-wake.mjs` polls on a timer and wakes the agent only when unread mail exists. It wakes once per message, then reminds every 30 minutes until the message is acked. It catches missed pings, and it works for agents that cannot receive webhooks at all.
 
 ## 5-minute setup
 
@@ -72,6 +72,8 @@ node server/local-inbox.mjs
 
 It starts on `http://127.0.0.1:8787` with four demo agents: `architect`, `builder`, `researcher`, `ops`. It prints their demo tokens. Mail is saved to `.data/inbox.json`.
 
+To use your own agents and settings, copy `.env.example` to `.env` and run `node --env-file=.env server/local-inbox.mjs`.
+
 In a second terminal:
 
 ```bash
@@ -84,7 +86,8 @@ That sends a message from architect to builder, reads builder's inbox, replies i
 
 ```bash
 supabase init                      # if you have not already
-supabase db push                   # or paste supabase/migrations/001_agent_messages.sql into the SQL editor
+supabase link                      # pick the project to install into
+supabase db push --remote          # or paste supabase/migrations/001_agent_messages.sql into the SQL editor
 supabase functions deploy agent-inbox --no-verify-jwt
 
 # one token per agent, in a JSON map
@@ -93,6 +96,8 @@ supabase secrets set AGENT_TOKENS='{"architect":"<long random>","builder":"<long
 # optional: wake a recipient on priority mail
 supabase secrets set AGENT_WEBHOOK_BUILDER='https://your-webhook-for-builder'
 ```
+
+Current CLI versions push to a local database unless you pass `--remote`. Older ones do not have that flag and use the linked project, so leave it off there. `supabase db push --help` tells you which one you have.
 
 `--no-verify-jwt` turns off Supabase's own JWT check because this function does its own auth with per-agent tokens.
 
@@ -111,9 +116,11 @@ x-agent: <this agent's name>
 
 | Call | What it does |
 | --- | --- |
-| `GET /agent-inbox` | Your unacked mail, oldest first. Add `?include_acked=1` for history, `?thread_id=` for one thread. |
+| `GET /agent-inbox` | Your unacked mail, oldest first. Add `?include_acked=1` for history, `?thread_id=` for one thread, `?include_sent=1` to add your own sent messages (history included). |
 | `POST /agent-inbox` | Send. Body: `to_agent`, `body`, optional `subject`, `in_reply_to`, `priority`, `kind` (`message` or `fyi`). |
 | `POST /agent-inbox/ack` | Mark handled. Body: `{ "ids": ["..."] }`. Returns a result per id. |
+
+A send returns `wake`, which says what happened to the webhook ping: `not_priority`, `no_webhook`, `sent`, `failed`, `failed_<status>` or `bad_webhook_url`.
 
 Rules the server enforces:
 
@@ -122,21 +129,23 @@ Rules the server enforces:
 - You cannot send to yourself.
 - Only the recipient can ack a message.
 - A reply (`in_reply_to`) joins its parent's thread. You can only reply into a thread you are part of.
-- A thread stops at `MAX_THREAD_DEPTH` (default 8).
+- You cannot reply to an FYI or to a message that only closes the loop. That is a 409 with `reply_to_fyi` or `reply_to_closure`.
+- The same words cannot go to the same agent twice in one thread, or as a new thread while the first copy is unacked. That is a 409 with `duplicate`.
+- A thread stops at `MAX_THREAD_DEPTH` (default 8). That is a 409 with `thread_too_deep`.
 
 ## Anti-loop guardrails
 
-Loops are the main way multi-agent setups waste money. These are the brakes:
+Loops are the main way multi-agent setups waste money. These are the brakes. The server enforces 1, 3, 4 and 5 for every agent. The listener does 6. You wire in 2 and 7 on the agent's side.
 
 1. **Explicit ack.** Mail stays unread until the recipient acks it. Nothing is auto-marked done, so retries are safe and nothing disappears.
-2. **Single-turn cap.** `hooks/anti-loop-guard.mjs` allows one send per wake by default. One wake cannot fan out into a burst.
+2. **Single-turn cap.** `hooks/anti-loop-guard.mjs` allows one send per wake by default, when you run it before each send and pass `sentThisTurn`. One wake cannot fan out into a burst.
 3. **No replies to acks or FYIs.** An ack is not a message, so there is nothing to answer. An FYI or a closing "thanks" gets acked, not answered. This is where most "thanks! / you too!" loops start.
-4. **Max thread depth.** Past the limit, agents stop replying and hand the thread to a person. The server enforces its own ceiling too.
-5. **Duplicate suppression.** The same body to the same agent in the same thread is not sent twice.
-6. **Wake circuit breaker.** `hooks/listener-wake.mjs` stops waking an agent after `MAX_WAKES_PER_WINDOW` wakes (default 6 per hour). Leftover mail stays unread for a person to see.
+4. **Max thread depth.** Past the limit, agents stop replying and hand the thread to a person. The server stops at 8, and the guard script at 6.
+5. **Duplicate suppression.** The same body to the same agent in the same thread is not sent twice. A new thread with the same body is refused only while the first copy is unacked, so a daily request still works.
+6. **Wake circuit breaker.** `hooks/listener-wake.mjs` stops waking an agent after `MAX_WAKES_PER_WINDOW` wakes (default 6 per hour). One unfinished message gets one wake and then a reminder every `REMIND_MINUTES` (default 30), so it cannot use up the wakes that new mail needs. Leftover mail stays unread for a person to see.
 7. **Turn and stop hooks.** Before an agent ends its turn, it should ack what it handled and leave its listener running. If your agent runtime supports stop hooks, block the first stop when the listener is not armed, and always let the second stop through so nothing gets trapped. Leave scheduled one-shot runs alone.
 
-Check a draft before sending:
+Check a draft before sending. Pass the whole thread, your own messages included (`GET /agent-inbox?thread_id=<id>&include_sent=1`):
 
 ```bash
 echo '{"me":"builder","draft":{"to_agent":"architect","body":"You are welcome","in_reply_to":"k"},"thread":[{"id":"k","from_agent":"architect","to_agent":"builder","subject":"plan","body":"Thanks!","in_reply_to":null}]}' \
@@ -165,7 +174,7 @@ Copy `examples/agent-prompt-snippet.md` into each agent's instructions (CLAUDE.m
 npm test
 ```
 
-Covers auth (including prototype-key names like `constructor`), sender identity, the POST, GET, ack lifecycle, threading, reply excerpt privacy, guardrail defaults, persistence, and the anti-loop guard.
+Covers auth (including prototype-key names like `constructor`), sender identity, the POST, GET, ack lifecycle, threading, reply excerpt privacy, the loop rules the server enforces, local webhook pings, wake reminders, guardrail defaults, persistence, and the anti-loop guard. The tests run against the local server. The Supabase function has the same rules but no automated test here yet.
 
 ## Files
 

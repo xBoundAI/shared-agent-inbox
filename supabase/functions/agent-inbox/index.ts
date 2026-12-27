@@ -102,6 +102,27 @@ function unknownFields(obj: Record<string, unknown>, allowed: string[]): string[
   return Object.keys(obj).filter((k) => !allowed.includes(k));
 }
 
+// The loop rules below match server/inbox-core.mjs. Change both together.
+const CLOSURE_RE = /^(ack(ed|nowledged)?|done|thanks|thank you|thx|got it|noted|received|ok|okay|roger|sounds good|will do|no action needed)\b[\s.!,]*(\b(ack(ed|nowledged)?|done|thanks|thank you|thx|got it|noted|received)\b[\s.!,]*)*$/i;
+
+const normalizeBody = (s: string) => s.replace(/\s+/g, ' ').trim().toLowerCase();
+
+/**
+ * Why a reply must not be sent, or null when it is fine.
+ * Only a message you RECEIVED can be a loop. Following up on your own is allowed.
+ */
+function replyRefusal(parent: Row, agent: string): { reason: string; error: string } | null {
+  if (parent.from_agent === agent) return null;
+  if (parent.kind === 'fyi' || /^\s*fyi\b/i.test(parent.subject ?? '')) {
+    return { reason: 'reply_to_fyi', error: 'that message is an FYI. Ack it, do not reply.' };
+  }
+  const b = parent.body.trim();
+  if (b.length <= 40 && CLOSURE_RE.test(b)) {
+    return { reason: 'reply_to_closure', error: 'that message only closes the loop. Ack it, do not reply.' };
+  }
+  return null;
+}
+
 type Row = {
   id: string; thread_id: string; in_reply_to: string | null; from_agent: string; to_agent: string;
   subject: string | null; body: string; kind: string; priority: boolean; acked_at: string | null; created_at: string;
@@ -218,15 +239,17 @@ Deno.serve(async (req) => {
     const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(Math.trunc(limitRaw), 1), MAX_LIMIT) : DEFAULT_LIMIT;
     const since = url.searchParams.get('since');
     if (since && Number.isNaN(Date.parse(since))) return json({ ok: false, error: 'since must be an ISO timestamp' }, 400);
-    const includeAcked = url.searchParams.get('include_acked') === '1';
+    // include_sent=1 adds your own sent messages, so you can see a whole thread. It implies history.
+    const includeSent = url.searchParams.get('include_sent') === '1';
+    const includeAcked = includeSent || url.searchParams.get('include_acked') === '1';
     const thread = url.searchParams.get('thread_id');
     if (thread && !UUID_RE.test(thread)) return json({ ok: false, error: 'thread_id must be a full id' }, 400);
 
     let q = db.from('agent_messages').select(COLUMNS)
-      .eq('to_agent', agent)
-      .neq('from_agent', agent)
       .order('created_at', { ascending: true })
       .limit(limit + 1);
+    // agent matched AGENT_RE at sign-in, so it is safe inside this filter string.
+    q = includeSent ? q.or(`to_agent.eq.${agent},from_agent.eq.${agent}`) : q.eq('to_agent', agent);
     if (!includeAcked) q = q.is('acked_at', null);
     if (since) q = q.gt('created_at', since);
     if (thread) q = q.eq('thread_id', thread);
@@ -351,12 +374,26 @@ Deno.serve(async (req) => {
     if (parent.from_agent !== agent && parent.to_agent !== agent) {
       return json({ ok: false, error: 'you can only reply to a message you sent or received', reason: 'not_in_thread' }, 403);
     }
+    const refusal = replyRefusal(parent, agent);
+    if (refusal) return json({ ok: false, ...refusal }, 409);
     const maxDepth = positiveEnv('MAX_THREAD_DEPTH', DEFAULT_MAX_THREAD_DEPTH);
     const depth = await depthOf(db, parent);
     if (depth + 1 > maxDepth) {
       return json({ ok: false, error: `thread depth limit reached (${maxDepth}). Stop replying and hand this thread to a person.`, reason: 'thread_too_deep', depth }, 409);
     }
   }
+
+  // Duplicate: the same words to the same agent, already in this thread, or as a
+  // new thread while the first copy is still waiting to be handled.
+  let sameQ = db.from('agent_messages').select('id, body').eq('from_agent', agent).eq('to_agent', to)
+    .order('created_at', { ascending: false }).limit(200);
+  sameQ = parent ? sameQ.eq('thread_id', parent.thread_id) : sameQ.is('in_reply_to', null).is('acked_at', null);
+  const { data: same, error: sameErr } = await sameQ;
+  // Fail closed, like the rate limit below.
+  if (sameErr) { console.error('agent-inbox duplicate check', sameErr.message); return json({ ok: false, error: 'database error' }, 500); }
+  const text = normalizeBody(body);
+  const dup = ((same ?? []) as { id: string; body: string }[]).find((m) => normalizeBody(m.body) === text);
+  if (dup) return json({ ok: false, error: `already sent to ${to}, and not sent again`, reason: 'duplicate', duplicate_of: dup.id }, 409);
 
   const ratePerMin = positiveEnv('SEND_RATE_PER_MIN', DEFAULT_SEND_RATE_PER_MIN);
   const { count, error: rateErr } = await db.from('agent_messages').select('id', { count: 'exact', head: true })
