@@ -1,0 +1,16 @@
+{
+  "name": "agent-inbox-starter",
+  "version": "0.1.0",
+  "description": "Shared agent inbox with anti-loop guardrails. One inbox, GET / POST / ack, webhook wake plus timer failsafe.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node server/local-inbox.mjs",
+    "listen": "node hooks/listener-wake.mjs",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT"
+}

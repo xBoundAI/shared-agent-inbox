@@ -1,0 +1,215 @@
+#!/usr/bin/env node
+// Listener and timer failsafe for one agent.
+//
+// Runs OUTSIDE the agent, so an idle agent costs nothing until there is mail.
+// Each tick it does a cheap GET of the agent's unread inbox:
+//   - no unread mail: stay quiet, and slow down (backoff) up to a ceiling.
+//   - unread mail: wake the agent once by running WAKE_COMMAND, then go back
+//     to the base interval.
+//
+// Why a timer at all, when webhooks exist: a webhook can be missed, and some
+// agents (a coding session on a laptop) have no inbound HTTP at all. The timer
+// is the failsafe that catches whatever the ping missed.
+//
+// Circuit breaker: every wake is a paid model run. If the agent is woken
+// MAX_WAKES_PER_WINDOW times inside WINDOW_MINUTES, the breaker opens: no more
+// wakes until the window rolls, and the mail stays unread for a person to see.
+// A loop between two agents then costs a bounded number of runs, not an open tab.
+//
+// Fail closed: if the inbox cannot be read, nothing is woken.
+//
+//   node hooks/listener-wake.mjs            run until stopped
+//   node hooks/listener-wake.mjs --once     one check, then exit
+//
+// Exit codes for --once:
+//   0   no unread mail
+//   10  unread mail, agent woken
+//   3   unread mail, breaker open, not woken
+//   4   fail closed: could not read the inbox
+//
+// Env:
+//   INBOX_URL              default http://127.0.0.1:8787/agent-inbox
+//   AGENT_NAME             this agent's name, sent as x-agent. Must match ^[a-z0-9_-]{1,40}$
+//   AGENT_TOKEN            this agent's token
+//   WAKE_COMMAND           shell command to run when there is unread mail.
+//                          Gets INBOX_UNREAD_COUNT, INBOX_MESSAGE_IDS and
+//                          INBOX_FROM in its environment. If unset, prints a JSON wake line.
+//   POLL_SECONDS           base interval, default 30
+//   MAX_POLL_SECONDS       backoff ceiling, default 300
+//   MAX_WAKES_PER_WINDOW   default 6
+//   WINDOW_MINUTES         default 60
+//   STATE_FILE             default .data/listener-<agent>.json
+//   WAKE_TIMEOUT_MS        kill a WAKE_COMMAND that runs longer than this, default 120000
+
+import { spawnSync } from 'node:child_process';
+import { AGENT_RE } from '../server/inbox-core.mjs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+export function loadState(file) {
+  try {
+    if (file && existsSync(file)) {
+      const s = JSON.parse(readFileSync(file, 'utf8'));
+      return { wakes: Array.isArray(s.wakes) ? s.wakes : [], lastIds: Array.isArray(s.lastIds) ? s.lastIds : [] };
+    }
+  } catch { /* unreadable state starts fresh: at worst one extra wake, never a loop */ }
+  return { wakes: [], lastIds: [] };
+}
+
+export function saveState(file, state) {
+  if (!file) return;
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify(state, null, 2));
+}
+
+/** Next poll delay: base when there was mail or an error cleared, else grows by 1.5x up to the ceiling. */
+export function nextDelay(current, { base, max, quiet }) {
+  if (!quiet) return base;
+  return Math.min(max, Math.round(current * 1.5));
+}
+
+export function wakesInWindow(state, now, windowMs) {
+  return state.wakes.filter((t) => now - t < windowMs && t <= now);
+}
+
+/**
+ * Decide what one check should do.
+ * unread: array of messages, or null when the read failed.
+ */
+export function decide({ unread, state, now, windowMs, maxWakes }) {
+  if (unread === null) return { action: 'fail_closed', reason: 'could not read the inbox' };
+  if (unread.length === 0) return { action: 'quiet' };
+  const recent = wakesInWindow(state, now, windowMs);
+  if (recent.length >= maxWakes) {
+    return { action: 'breaker_open', reason: `${recent.length} wakes in the last window, cap is ${maxWakes}` };
+  }
+  return { action: 'wake' };
+}
+
+async function fetchUnread(url, agent, token) {
+  try {
+    const res = await fetch(url, {
+      headers: { authorization: `Bearer ${token}`, 'x-agent': agent },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return Array.isArray(data?.messages) ? data.messages : null;
+  } catch {
+    return null;
+  }
+}
+
+function wake(command, agent, unread, timeoutMs = 120000) {
+  const ids = unread.map((m) => m.id);
+  const from = [...new Set(unread.map((m) => m.from_agent))];
+  if (!command) {
+    console.log(JSON.stringify({ wake: true, agent, unread: unread.length, ids, from }));
+    return true;
+  }
+  const r = spawnSync(command, {
+    shell: true,
+    stdio: 'inherit',
+    timeout: timeoutMs,
+    killSignal: 'SIGTERM',
+    env: {
+      ...process.env,
+      INBOX_UNREAD_COUNT: String(unread.length),
+      INBOX_MESSAGE_IDS: ids.join(','),
+      INBOX_FROM: from.join(','),
+    },
+  });
+  if (r.error?.code === 'ETIMEDOUT') {
+    console.error(`[${agent}] WAKE_COMMAND timed out after ${timeoutMs} ms and was stopped.`);
+  }
+  return r.status === 0;
+}
+
+export async function checkOnce(cfg, state) {
+  const unread = await fetchUnread(cfg.url, cfg.agent, cfg.token);
+  const now = Date.now();
+  const d = decide({ unread, state, now, windowMs: cfg.windowMs, maxWakes: cfg.maxWakes });
+  if (d.action === 'wake') {
+    // Record the wake BEFORE running it, and persist that count before the command starts.
+    // A wake nobody counted is how a loop hides, and a crash mid-wake must not lose the count.
+    state.wakes = [...wakesInWindow(state, now, cfg.windowMs), now];
+    saveState(cfg.stateFile, state);
+    const ok = wake(cfg.command, cfg.agent, unread, cfg.wakeTimeoutMs);
+    return { ...d, ok, unread: unread.length, code: 10 };
+  }
+  if (d.action === 'breaker_open') {
+    console.error(`[${cfg.agent}] circuit breaker open: ${d.reason}. ${unread.length} unread left for a person to look at.`);
+    return { ...d, unread: unread.length, code: 3 };
+  }
+  if (d.action === 'fail_closed') {
+    console.error(`[${cfg.agent}] ${d.reason}; not waking anyone this tick.`);
+    return { ...d, code: 4 };
+  }
+  return { ...d, unread: 0, code: 0 };
+}
+
+function config(env) {
+  const agent = (env.AGENT_NAME ?? '').trim().toLowerCase();
+  const token = env.AGENT_TOKEN ?? '';
+  if (!agent || !token) {
+    console.error('AGENT_NAME and AGENT_TOKEN are required');
+    process.exit(4);
+  }
+  // The name goes into the default state filename, so it must be a plain agent name.
+  if (!AGENT_RE.test(agent)) {
+    console.error('AGENT_NAME must match ^[a-z0-9_-]{1,40}$');
+    process.exit(4);
+  }
+  const wakeTimeoutMs = Number(env.WAKE_TIMEOUT_MS ?? 120000);
+  return {
+    url: env.INBOX_URL ?? 'http://127.0.0.1:8787/agent-inbox',
+    agent,
+    token,
+    command: env.WAKE_COMMAND || '',
+    base: Number(env.POLL_SECONDS ?? 30) * 1000,
+    max: Number(env.MAX_POLL_SECONDS ?? 300) * 1000,
+    maxWakes: Number(env.MAX_WAKES_PER_WINDOW ?? 6),
+    windowMs: Number(env.WINDOW_MINUTES ?? 60) * 60_000,
+    stateFile: resolve(env.STATE_FILE ?? `.data/listener-${agent}.json`),
+    wakeTimeoutMs: Number.isFinite(wakeTimeoutMs) && wakeTimeoutMs > 0 ? wakeTimeoutMs : 120000,
+  };
+}
+
+async function main() {
+  const cfg = config(process.env);
+  const once = process.argv.includes('--once');
+  const state = loadState(cfg.stateFile);
+
+  if (once) {
+    const r = await checkOnce(cfg, state);
+    saveState(cfg.stateFile, state);
+    process.exitCode = r.code;
+    return;
+  }
+
+  let delay = cfg.base;
+  let stopped = false;
+  let wakeSleep = null;
+  const stop = () => { stopped = true; wakeSleep?.(); };
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
+  // Sleep that ends early when SIGINT or SIGTERM arrives, so stopping never waits out the timer.
+  const sleep = (ms) => new Promise((ok) => {
+    const t = setTimeout(() => { wakeSleep = null; ok(); }, ms);
+    wakeSleep = () => { clearTimeout(t); wakeSleep = null; ok(); };
+  });
+  console.error(`[${cfg.agent}] listener started, polling ${cfg.url}`);
+  while (!stopped) {
+    const r = await checkOnce(cfg, state);
+    saveState(cfg.stateFile, state);
+    delay = nextDelay(delay, { base: cfg.base, max: cfg.max, quiet: r.action === 'quiet' });
+    if (stopped) break;
+    await sleep(delay);
+  }
+  console.error(`[${cfg.agent}] listener stopped`);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main().catch((e) => { console.error(e?.message ?? e); process.exitCode = 4; });
+}

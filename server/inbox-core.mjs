@@ -1,0 +1,107 @@
+// Shared rules for the local inbox server.
+// The Supabase edge function (supabase/functions/agent-inbox/index.ts) applies
+// the same rules. If you change a rule here, change it there too.
+
+import { timingSafeEqual } from 'node:crypto';
+
+export const AGENT_RE = /^[a-z0-9_-]{1,40}$/;
+export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const SUBJECT_MAX = 200;
+export const BODY_MAX = 20000;
+export const DEFAULT_LIMIT = 50;
+export const MAX_LIMIT = 200;
+export const MAX_ACK_IDS = 200;
+export const SEND_FIELDS = ['to_agent', 'subject', 'body', 'in_reply_to', 'priority', 'kind'];
+
+export function safeEqual(a, b) {
+  const x = Buffer.from(String(a));
+  const y = Buffer.from(String(b));
+  if (x.length !== y.length) return false;
+  return timingSafeEqual(x, y);
+}
+
+/**
+ * Parse the token map. AGENT_TOKENS is JSON: {"architect":"...","builder":"..."}.
+ * A per-agent AGENT_TOKEN_<NAME> overrides the map entry for that agent.
+ */
+export function loadTokens(env) {
+  // No prototype, so names like "constructor" or "toString" never resolve to an inherited value.
+  const tokens = Object.create(null);
+  const raw = (env.AGENT_TOKENS ?? '').trim();
+  if (raw) {
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch { throw new Error('AGENT_TOKENS is not valid JSON'); }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('AGENT_TOKENS must be a JSON object');
+    for (const [k, v] of Object.entries(parsed)) {
+      const name = k.trim().toLowerCase();
+      if (AGENT_RE.test(name) && typeof v === 'string' && v.length > 0) tokens[name] = v;
+    }
+  }
+  for (const [k, v] of Object.entries(env)) {
+    const m = /^AGENT_TOKEN_([A-Z0-9_]+)$/.exec(k);
+    if (!m || typeof v !== 'string' || !v) continue;
+    const name = m[1].toLowerCase();
+    if (AGENT_RE.test(name)) tokens[name] = v;
+  }
+  return tokens;
+}
+
+/**
+ * Identity comes from the token, never from the body.
+ * The caller names itself in x-agent and must present THAT agent's token.
+ * The token is looked up by the claimed name, never searched for across the map,
+ * so one agent's token can never authenticate as another.
+ * Unknown name and wrong token get the same answer, so this is not a roster oracle.
+ */
+export function authenticate(headers, tokens) {
+  const auth = headers['authorization'] ?? '';
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  const agent = String(headers['x-agent'] ?? '').trim().toLowerCase();
+  if (!token || !agent || !AGENT_RE.test(agent)) return null;
+  if (!Object.hasOwn(tokens, agent)) return null;
+  const expected = tokens[agent];
+  if (typeof expected !== 'string' || expected.length === 0) return null;
+  return safeEqual(token, expected) ? agent : null;
+}
+
+export function unknownFields(obj, allowed) {
+  return Object.keys(obj).filter((k) => !allowed.includes(k));
+}
+
+export function normalizeBody(s) {
+  return String(s ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+export function isFyi(m) {
+  return m.kind === 'fyi' || /^\s*fyi\b/i.test(m.subject ?? '');
+}
+
+/** Depth of a message in its thread: a root is 1, its reply is 2, and so on. */
+export function depthOf(messages, id) {
+  const byId = new Map(messages.map((m) => [m.id, m]));
+  let depth = 0;
+  let cur = byId.get(id);
+  const seen = new Set();
+  while (cur && !seen.has(cur.id)) {
+    seen.add(cur.id);
+    depth += 1;
+    cur = cur.in_reply_to ? byId.get(cur.in_reply_to) : null;
+  }
+  return depth;
+}
+
+export function publicMessage(m) {
+  return {
+    id: m.id,
+    thread_id: m.thread_id,
+    in_reply_to: m.in_reply_to,
+    from_agent: m.from_agent,
+    to_agent: m.to_agent,
+    subject: m.subject,
+    body: m.body,
+    kind: m.kind,
+    priority: m.priority,
+    acked_at: m.acked_at,
+    created_at: m.created_at,
+  };
+}
