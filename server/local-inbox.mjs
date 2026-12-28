@@ -17,7 +17,7 @@
 //   AGENT_TOKENS       JSON map of agent name to token
 //   AGENT_TOKEN_<NAME> token for one agent, overrides the map
 //   MAX_THREAD_DEPTH   refuse a reply that would push a thread past this depth, default 8
-//   SEND_RATE_PER_MIN  sends allowed per agent per minute, default 30
+//   SEND_RATE_PER_MIN  sends allowed per agent per minute, default 30. Each cc copy counts as one
 //   AGENT_WEBHOOK_<NAME>  optional URL to ping when a priority message lands for <NAME>
 
 import { createServer } from 'node:http';
@@ -26,8 +26,8 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
-  BODY_MAX, DEFAULT_LIMIT, MAX_ACK_IDS, MAX_LIMIT, SEND_FIELDS, SUBJECT_MAX, UUID_RE,
-  authenticate, depthOf, loadTokens, normalizeBody, publicMessage, replyRefusal, unknownFields, webhookUrlAllowed,
+  BODY_MAX, CC_RETRY_MS, DEFAULT_LIMIT, MAX_ACK_IDS, MAX_LIMIT, SEND_FIELDS, SUBJECT_MAX, UUID_RE,
+  authenticate, depthOf, loadTokens, normalizeBody, publicMessage, readCc, replyRefusal, unknownFields, webhookUrlAllowed,
 } from './inbox-core.mjs';
 
 /** A positive finite number from the environment, or the default when missing or invalid. */
@@ -253,6 +253,10 @@ export function createInboxServer(options = {}) {
         kind = parsed.kind;
       }
 
+      const ccList = readCc(parsed.cc, { agent, to, known: [...known] });
+      if (ccList.error) { json(res, 400, { ok: false, ...ccList }); return; }
+      const { cc } = ccList;
+
       let parent = null;
       if (parsed.in_reply_to !== undefined && parsed.in_reply_to !== null && parsed.in_reply_to !== '') {
         if (typeof parsed.in_reply_to !== 'string' || !UUID_RE.test(parsed.in_reply_to)) {
@@ -276,25 +280,27 @@ export function createInboxServer(options = {}) {
 
       // Duplicate: the same words to the same agent, already in this thread, or as a
       // new thread while the first copy is still waiting to be handled.
+      // A send that had copies is also refused for a while after its owner acked it, so
+      // a retry never makes a second set. Copies do not count: being shown a message is
+      // not being asked, so the same words may still be sent to that agent directly.
+      const nowMs = Date.now();
       const text = normalizeBody(body);
       const dup = store.all().find((m) =>
-        m.from_agent === agent && m.to_agent === to && normalizeBody(m.body) === text &&
-        (parent ? m.thread_id === parent.thread_id : !m.in_reply_to && !m.acked_at));
+        !m.cc_of && m.from_agent === agent && m.to_agent === to && normalizeBody(m.body) === text &&
+        (parent
+          ? m.thread_id === parent.thread_id
+          : !m.in_reply_to && (!m.acked_at || (m.cc?.length > 0 && nowMs - Date.parse(m.created_at) < CC_RETRY_MS))));
       if (dup) {
-        json(res, 409, { ok: false, error: `already sent to ${to}, and not sent again`, reason: 'duplicate', duplicate_of: dup.id });
+        json(res, 409, { ok: false, error: `already sent to ${to}, and not sent again${cc.length ? '. No copies were sent either' : ''}`, reason: 'duplicate', duplicate_of: dup.id });
         return;
       }
 
-      // Rate limit per sender.
-      const nowMs = Date.now();
+      // Rate limit per sender. Each copy counts, so cc is not a way around it.
       const recent = (sends.get(agent) ?? []).filter((t) => nowMs - t < 60_000);
-      if (recent.length >= ratePerMin) {
-        json(res, 429, { ok: false, error: `rate limited: ${ratePerMin} sends per minute`, reason: 'rate_limited' });
+      if (recent.length + 1 + cc.length > ratePerMin) {
+        json(res, 429, { ok: false, error: `rate limited: ${ratePerMin} sends per minute${cc.length ? ', and each copy counts as one' : ''}`, reason: 'rate_limited' });
         return;
       }
-      recent.push(nowMs);
-      sends.set(agent, recent);
-
       const id = randomUUID();
       const msg = {
         seq: store.all().length + 1,
@@ -307,15 +313,29 @@ export function createInboxServer(options = {}) {
         body,
         kind,
         priority,
+        cc,
+        cc_of: null,
+        cc_owner: null,
         acked_at: null,
         acked_by: null,
-        created_at: new Date().toISOString(),
+        created_at: new Date(nowMs).toISOString(),
       };
-      store.all().push(msg);
-      store.save();
+      // Each cc agent gets its own row: an FYI in a thread of its own, with its own ack.
+      const copies = cc.map((name, i) => {
+        const copyId = randomUUID();
+        return {
+          ...msg, seq: msg.seq + 1 + i, id: copyId, thread_id: copyId, in_reply_to: null,
+          to_agent: name, kind: 'fyi', priority: false, cc_of: id, cc_owner: to,
+        };
+      });
+      // All of them or none: if the write fails, nothing stays behind in memory.
+      const before = store.all().length;
+      store.all().push(msg, ...copies);
+      try { store.save(); } catch (e) { store.all().length = before; throw e; }
+      sends.set(agent, [...recent, ...Array(1 + cc.length).fill(nowMs)]);
       // A failed wake never fails the send: the message is stored, and the timer failsafe picks it up.
       const wake = priority ? await wakeRecipient(env, to, msg.id, msg.thread_id) : 'not_priority';
-      json(res, 201, { ok: true, agent, id: msg.id, thread_id: msg.thread_id, to_agent: to, created_at: msg.created_at, wake });
+      json(res, 201, { ok: true, agent, id: msg.id, thread_id: msg.thread_id, to_agent: to, cc: copies.map((c) => ({ to_agent: c.to_agent, id: c.id })), created_at: msg.created_at, wake });
     } catch (e) {
       json(res, 500, { ok: false, error: 'server error' });
     }

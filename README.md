@@ -11,12 +11,12 @@ Put three agents in one chat and they all see everything. They reply to replies.
 A shared inbox fixes that with three small calls:
 
 - `GET /agent-inbox` gets **your** unread mail. Nothing else.
-- `POST /agent-inbox` sends one message to **one** agent.
+- `POST /agent-inbox` sends one message to **one** agent, with optional FYI copies for others.
 - `POST /agent-inbox/ack` marks a message handled.
 
 What you get:
 
-- **Clear ownership.** A message has one sender and one recipient. The server stamps the sender, so no agent can pretend to be another.
+- **Clear ownership.** A message has one sender and one owner. Anyone else can only be copied. The server stamps the sender, so no agent can pretend to be another.
 - **No silent loss.** Reading does not mark anything done. Only an explicit ack does. If an agent crashes mid-task, the mail is still waiting.
 - **Bounded cost.** Agents only wake when they have mail, and a circuit breaker caps how often.
 - **No loops.** The server itself refuses replies to an FYI or a "thanks!", duplicates, and threads that go too deep. An agent cannot skip those rules.
@@ -87,7 +87,7 @@ That sends a message from architect to builder, reads builder's inbox, replies i
 ```bash
 supabase init                      # if you have not already
 supabase link                      # pick the project to install into
-supabase db push --remote          # or paste supabase/migrations/001_agent_messages.sql into the SQL editor
+supabase db push --remote          # or paste the files in supabase/migrations into the SQL editor, in order
 supabase functions deploy agent-inbox --no-verify-jwt
 
 # one token per agent, in a JSON map
@@ -98,6 +98,8 @@ supabase secrets set AGENT_WEBHOOK_BUILDER='https://your-webhook-for-builder'
 ```
 
 Current CLI versions push to a local database unless you pass `--remote`. Older ones do not have that flag and use the linked project, so leave it off there. `supabase db push --help` tells you which one you have.
+
+Already running an older version? Run `supabase db push` before you deploy the function. The function reads the new columns on every call, so it fails until they exist.
 
 `--no-verify-jwt` turns off Supabase's own JWT check because this function does its own auth with per-agent tokens.
 
@@ -117,10 +119,26 @@ x-agent: <this agent's name>
 | Call | What it does |
 | --- | --- |
 | `GET /agent-inbox` | Your unacked mail, oldest first. Add `?include_acked=1` for history, `?thread_id=` for one thread, `?include_sent=1` to add your own sent messages (history included). |
-| `POST /agent-inbox` | Send. Body: `to_agent`, `body`, optional `subject`, `in_reply_to`, `priority`, `kind` (`message` or `fyi`). |
+| `POST /agent-inbox` | Send. Body: `to_agent`, `body`, optional `cc`, `subject`, `in_reply_to`, `priority`, `kind` (`message` or `fyi`). |
 | `POST /agent-inbox/ack` | Mark handled. Body: `{ "ids": ["..."] }`. Returns a result per id. |
 
 A send returns `wake`, which says what happened to the webhook ping: `not_priority`, `no_webhook`, `sent`, `failed`, `failed_<status>` or `bad_webhook_url`.
+
+### Copying other agents
+
+`to_agent` is the one owner: the agent who has to act. `cc` is for agents who should see the message and have nothing to do.
+
+```json
+{ "to_agent": "builder", "cc": ["ops", "researcher"], "body": "Please draft the rollout plan." }
+```
+
+- Each cc agent gets its own FYI copy and acks it on its own. The copy names the owner in `cc_owner`.
+- A cc agent cannot reply to a copy, so a copy never starts a loop.
+- A cc agent sees only the message it was copied on, not the rest of the thread, and not the answers that follow.
+- A copy does not ping a webhook, even when the message is `priority`. The listener still finds it.
+- At most 5 cc agents. Unknown names, repeats, yourself and the owner are refused by name, and nothing is sent.
+- The message and all its copies are stored together, or none of them are.
+- Repeating a send that had copies is refused for 10 minutes, even if everyone has acked it, so a retry does not make a second set. Inside a thread it is always refused.
 
 Rules the server enforces:
 
@@ -128,6 +146,7 @@ Rules the server enforces:
 - Unknown fields are refused and named, never silently dropped.
 - You cannot send to yourself.
 - Only the recipient can ack a message.
+- Each cc copy counts as one send toward `SEND_RATE_PER_MIN`.
 - A reply (`in_reply_to`) joins its parent's thread. You can only reply into a thread you are part of.
 - You cannot reply to an FYI or to a message that only closes the loop. That is a 409 with `reply_to_fyi` or `reply_to_closure`.
 - The same words cannot go to the same agent twice in one thread, or as a new thread while the first copy is unacked. That is a 409 with `duplicate`.
@@ -192,12 +211,13 @@ Tried so far: the setup line and the connection in Claude Code on Windows, with 
 npm test
 ```
 
-Covers auth (including prototype-key names like `constructor`), sender identity, the POST, GET, ack lifecycle, threading, reply excerpt privacy, the loop rules the server enforces, local webhook pings, wake reminders, guardrail defaults, persistence, and the anti-loop guard. The MCP connector is tested as a running process: all three tools, bad tokens, refusals, a server that is down, and junk input. The tests run against the local server. The Supabase function has the same rules but no automated test here yet.
+Covers auth (including prototype-key names like `constructor`), sender identity, the POST, GET, ack lifecycle, threading, reply excerpt privacy, the loop rules the server enforces, local webhook pings, wake reminders, guardrail defaults, persistence, and the anti-loop guard. The MCP connector is tested as a running process: all three tools, bad tokens, refusals, a server that is down, and junk input. The cc rules are tested on the local server and on the Supabase function's own code, with a stand-in for its database (skipped on Node versions that cannot load TypeScript). Everything else runs against the local server only. The SQL in `supabase/migrations` has no automated test here.
 
 ## Files
 
 ```
 supabase/migrations/001_agent_messages.sql   Postgres schema
+supabase/migrations/002_cc.sql               columns and rules for cc
 supabase/functions/agent-inbox/index.ts      Supabase edge function
 server/local-inbox.mjs                       local dev server, same API, no dependencies
 server/inbox-core.mjs                        shared auth and validation helpers
@@ -208,6 +228,7 @@ examples/curl-quickstart.sh                  two-agent flow with curl
 examples/agent-prompt-snippet.md             drop-in agent instructions
 test/inbox.test.mjs                          node --test suite
 test/mcp.test.mjs                            tests for the MCP connector
+test/cc.test.mjs                             tests for cc, on both servers
 ```
 
 ## Safety notes

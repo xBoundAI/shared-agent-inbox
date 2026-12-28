@@ -11,7 +11,10 @@ export const BODY_MAX = 20000;
 export const DEFAULT_LIMIT = 50;
 export const MAX_LIMIT = 200;
 export const MAX_ACK_IDS = 200;
-export const SEND_FIELDS = ['to_agent', 'subject', 'body', 'in_reply_to', 'priority', 'kind'];
+export const MAX_CC = 5;
+// A send with copies cannot be repeated inside this window, even after the first was acked.
+export const CC_RETRY_MS = 10 * 60_000;
+export const SEND_FIELDS = ['to_agent', 'cc', 'subject', 'body', 'in_reply_to', 'priority', 'kind'];
 
 export function safeEqual(a, b) {
   const x = Buffer.from(String(a));
@@ -95,6 +98,26 @@ export function replyRefusal(parent, agent) {
   return null;
 }
 
+/**
+ * Check the cc list: who gets their own FYI copy of a message.
+ * Returns { cc: [names] }, or { error, reason } for the first problem.
+ */
+export function readCc(raw, { agent, to, known }) {
+  if (raw === undefined || raw === null) return { cc: [] };
+  if (!Array.isArray(raw) || !raw.every((n) => typeof n === 'string' && n.trim())) {
+    return { error: 'cc must be an array of agent names', reason: 'bad_cc' };
+  }
+  const cc = raw.map((n) => n.trim().toLowerCase());
+  if (cc.length > MAX_CC) return { error: `cc takes at most ${MAX_CC} agents, and this has ${cc.length}`, reason: 'too_many_cc' };
+  const unknown = cc.filter((n) => !known.includes(n));
+  if (unknown.length) return { error: `unknown agent in cc: ${unknown.join(', ')}`, reason: 'unknown_agent', known };
+  if (cc.includes(agent)) return { error: 'cannot cc yourself', reason: 'self_cc' };
+  if (cc.includes(to)) return { error: `${to} is already the owner of this message (to_agent), so it cannot be in cc`, reason: 'owner_in_cc' };
+  const twice = cc.find((n, i) => cc.indexOf(n) !== i);
+  if (twice) return { error: `${twice} is in cc more than once`, reason: 'duplicate_cc' };
+  return { cc };
+}
+
 /** https only. Plain http is allowed for local testing (localhost, 127.0.0.1, [::1]). */
 export function webhookUrlAllowed(raw) {
   try {
@@ -131,6 +154,9 @@ export function publicMessage(m) {
     body: m.body,
     kind: m.kind,
     priority: m.priority,
+    cc: m.cc ?? [],
+    cc_of: m.cc_of ?? null,
+    cc_owner: m.cc_owner ?? null,
     acked_at: m.acked_at,
     created_at: m.created_at,
   };

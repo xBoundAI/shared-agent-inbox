@@ -14,7 +14,7 @@
 //   AGENT_TOKEN_<NAME>    optional token for one agent, overrides the map
 //   AGENT_WEBHOOK_<NAME>  optional URL to ping when a priority message lands for <NAME>
 //   MAX_THREAD_DEPTH      optional, default 8
-//   SEND_RATE_PER_MIN     optional, default 30
+//   SEND_RATE_PER_MIN     optional, default 30. Each cc copy counts as one
 // SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are provided by the platform.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.121.0';
@@ -26,11 +26,14 @@ const BODY_MAX = 20000;
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
 const MAX_ACK_IDS = 200;
-const SEND_FIELDS = ['to_agent', 'subject', 'body', 'in_reply_to', 'priority', 'kind'];
+const MAX_CC = 5;
+// A send with copies cannot be repeated inside this window, even after the first was acked.
+const CC_RETRY_MS = 10 * 60_000;
+const SEND_FIELDS = ['to_agent', 'cc', 'subject', 'body', 'in_reply_to', 'priority', 'kind'];
 const MAX_REQUEST_BYTES = 64 * 1024;
 const DEFAULT_MAX_THREAD_DEPTH = 8;
 const DEFAULT_SEND_RATE_PER_MIN = 30;
-const COLUMNS = 'id, thread_id, in_reply_to, from_agent, to_agent, subject, body, kind, priority, acked_at, created_at';
+const COLUMNS = 'id, thread_id, in_reply_to, from_agent, to_agent, subject, body, kind, priority, cc, cc_of, cc_owner, acked_at, created_at';
 
 const cors = {
   'Access-Control-Allow-Origin': '*',
@@ -123,9 +126,30 @@ function replyRefusal(parent: Row, agent: string): { reason: string; error: stri
   return null;
 }
 
+/**
+ * Check the cc list: who gets their own FYI copy of a message.
+ * Matches readCc in server/inbox-core.mjs. Change both together.
+ */
+function readCc(raw: unknown, agent: string, to: string, known: string[]): { cc: string[] } | { error: string; reason: string; known?: string[] } {
+  if (raw === undefined || raw === null) return { cc: [] };
+  if (!Array.isArray(raw) || !raw.every((n) => typeof n === 'string' && n.trim())) {
+    return { error: 'cc must be an array of agent names', reason: 'bad_cc' };
+  }
+  const cc = raw.map((n: string) => n.trim().toLowerCase());
+  if (cc.length > MAX_CC) return { error: `cc takes at most ${MAX_CC} agents, and this has ${cc.length}`, reason: 'too_many_cc' };
+  const unknown = cc.filter((n) => !known.includes(n));
+  if (unknown.length) return { error: `unknown agent in cc: ${unknown.join(', ')}`, reason: 'unknown_agent', known };
+  if (cc.includes(agent)) return { error: 'cannot cc yourself', reason: 'self_cc' };
+  if (cc.includes(to)) return { error: `${to} is already the owner of this message (to_agent), so it cannot be in cc`, reason: 'owner_in_cc' };
+  const twice = cc.find((n, i) => cc.indexOf(n) !== i);
+  if (twice) return { error: `${twice} is in cc more than once`, reason: 'duplicate_cc' };
+  return { cc };
+}
+
 type Row = {
   id: string; thread_id: string; in_reply_to: string | null; from_agent: string; to_agent: string;
   subject: string | null; body: string; kind: string; priority: boolean; acked_at: string | null; created_at: string;
+  cc: string[]; cc_of: string | null; cc_owner: string | null;
 };
 
 async function depthOf(db: any, start: Row): Promise<number> {
@@ -363,6 +387,10 @@ Deno.serve(async (req) => {
     kind = parsed.kind;
   }
 
+  const ccList = readCc(parsed.cc, agent, to, Object.keys(tokens));
+  if ('error' in ccList) return json({ ok: false, ...ccList }, 400);
+  const { cc } = ccList;
+
   let parent: Row | null = null;
   if (parsed.in_reply_to !== undefined && parsed.in_reply_to !== null && parsed.in_reply_to !== '') {
     if (typeof parsed.in_reply_to !== 'string' || !UUID_RE.test(parsed.in_reply_to)) {
@@ -385,15 +413,23 @@ Deno.serve(async (req) => {
 
   // Duplicate: the same words to the same agent, already in this thread, or as a
   // new thread while the first copy is still waiting to be handled.
-  let sameQ = db.from('agent_messages').select('id, body').eq('from_agent', agent).eq('to_agent', to)
+  // A send that had copies is also refused for a while after its owner acked it, so
+  // a retry never makes a second set. Copies do not count: being shown a message is
+  // not being asked, so the same words may still be sent to that agent directly.
+  const retryFrom = new Date(Date.now() - CC_RETRY_MS).toISOString();
+  let sameQ = db.from('agent_messages').select('id, body, cc, acked_at').eq('from_agent', agent).eq('to_agent', to).is('cc_of', null)
     .order('created_at', { ascending: false }).limit(200);
-  sameQ = parent ? sameQ.eq('thread_id', parent.thread_id) : sameQ.is('in_reply_to', null).is('acked_at', null);
+  sameQ = parent
+    ? sameQ.eq('thread_id', parent.thread_id)
+    : sameQ.is('in_reply_to', null).or(`acked_at.is.null,created_at.gt.${retryFrom}`);
   const { data: same, error: sameErr } = await sameQ;
   // Fail closed, like the rate limit below.
   if (sameErr) { console.error('agent-inbox duplicate check', sameErr.message); return json({ ok: false, error: 'database error' }, 500); }
   const text = normalizeBody(body);
-  const dup = ((same ?? []) as { id: string; body: string }[]).find((m) => normalizeBody(m.body) === text);
-  if (dup) return json({ ok: false, error: `already sent to ${to}, and not sent again`, reason: 'duplicate', duplicate_of: dup.id }, 409);
+  const already = `already sent to ${to}, and not sent again${cc.length ? '. No copies were sent either' : ''}`;
+  const dup = ((same ?? []) as Pick<Row, 'id' | 'body' | 'cc' | 'acked_at'>[]).find((m) =>
+    normalizeBody(m.body) === text && (parent || !m.acked_at || m.cc.length > 0));
+  if (dup) return json({ ok: false, error: already, reason: 'duplicate', duplicate_of: dup.id }, 409);
 
   const ratePerMin = positiveEnv('SEND_RATE_PER_MIN', DEFAULT_SEND_RATE_PER_MIN);
   const { count, error: rateErr } = await db.from('agent_messages').select('id', { count: 'exact', head: true })
@@ -403,21 +439,31 @@ Deno.serve(async (req) => {
     console.error('agent-inbox rate limit', rateErr?.message ?? 'no count returned');
     return json({ ok: false, error: 'database error' }, 500);
   }
-  if (count >= ratePerMin) return json({ ok: false, error: `rate limited: ${ratePerMin} sends per minute`, reason: 'rate_limited' }, 429);
+  // Each copy counts, so cc is not a way around the limit.
+  if (count + 1 + cc.length > ratePerMin) {
+    return json({ ok: false, error: `rate limited: ${ratePerMin} sends per minute${cc.length ? ', and each copy counts as one' : ''}`, reason: 'rate_limited' }, 429);
+  }
 
-  const { data: inserted, error: insErr } = await db.from('agent_messages').insert({
-    from_agent: agent,
-    to_agent: to,
-    subject,
-    body,
-    kind,
-    priority,
+  const id = crypto.randomUUID();
+  const owned = {
+    id, from_agent: agent, to_agent: to, subject, body, kind, priority,
     in_reply_to: parent ? parent.id : null,
-  }).select('id, thread_id, created_at').single();
+    cc, cc_of: null as string | null, cc_owner: null as string | null,
+  };
+  // Each cc agent gets its own row: an FYI in a thread of its own, with its own ack.
+  const copies = cc.map((name) => ({
+    ...owned, id: crypto.randomUUID(), to_agent: name, kind: 'fyi', priority: false, in_reply_to: null, cc_of: id, cc_owner: to,
+  }));
+  // One insert, so the database stores all of them or none. Every row has the same keys,
+  // because a key missing from one row of a bulk insert is written as null.
+  const { data: rows, error: insErr } = await db.from('agent_messages').insert([owned, ...copies]).select('id, thread_id, created_at');
+  // Two retries at the same moment both pass the check above. A unique index stops the second.
+  if (insErr?.code === '23505') return json({ ok: false, error: already, reason: 'duplicate' }, 409);
+  const inserted = ((rows ?? []) as Pick<Row, 'id' | 'thread_id' | 'created_at'>[]).find((r) => r.id === id);
   if (insErr || !inserted) { console.error('agent-inbox send', insErr?.message); return json({ ok: false, error: 'database error' }, 500); }
 
   // A failed wake never fails the send: the message is stored, and the timer failsafe picks it up.
   const wake = priority ? await wakeRecipient(to, inserted.id, inserted.thread_id) : 'not_priority';
 
-  return json({ ok: true, agent, id: inserted.id, thread_id: inserted.thread_id, to_agent: to, created_at: inserted.created_at, wake }, 201);
+  return json({ ok: true, agent, id: inserted.id, thread_id: inserted.thread_id, to_agent: to, cc: copies.map((c) => ({ to_agent: c.to_agent, id: c.id })), created_at: inserted.created_at, wake }, 201);
 });

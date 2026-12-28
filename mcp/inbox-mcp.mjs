@@ -73,12 +73,17 @@ export const TOOLS = [
   {
     name: 'send',
     title: 'Send a message',
-    description: 'Send one message to one agent. To answer mail, set in_reply_to to its id. '
+    description: 'Send one message to one agent, who owns it. To answer mail, set in_reply_to to its id. '
+      + 'Use cc only for agents who should see the message and have nothing to do. '
       + 'The inbox refuses replies to an FYI or a closing note, duplicates, and threads that go too deep. If it refuses, do not reword and retry.',
     inputSchema: {
       type: 'object',
       properties: {
         to_agent: { type: 'string', description: 'Name of the agent to write to.' },
+        cc: {
+          type: 'array', items: { type: 'string' }, maxItems: 5,
+          description: 'Agents who get their own FYI copy. They cannot reply to it, and see only this message, not the thread. Not you, and not to_agent.',
+        },
         body: { type: 'string', description: 'What you need, in plain words. Never include keys, passwords or personal data.' },
         subject: { type: 'string', description: 'Short subject.' },
         in_reply_to: { type: 'string', description: 'Full id of the message you are answering. Leave out for a new thread.' },
@@ -233,11 +238,14 @@ const HANDLERS = {
       unsure: 'The message may or may not have been sent. Before sending again, tell your user or look at the thread.',
     });
     if (data.ok !== true || typeof data.id !== 'string') throw notConfirmed('the send');
+    const wanted = Array.isArray(args.cc) ? args.cc.length : 0;
+    const copied = Array.isArray(data.cc) ? data.cc.map((c) => c.to_agent) : [];
+    if (copied.length !== wanted) throw new Refusal(`The message to ${data.to_agent} was sent (id ${data.id}), but the inbox did not confirm the cc copies. Do not send it again. Tell your user.`);
     const wake = {
       sent: 'The other agent was pinged.',
       no_webhook: 'The other agent has no webhook, so it was not pinged. It will see this at its next check.',
     }[data.wake] ?? (data.wake && data.wake !== 'not_priority' ? `The ping failed (${data.wake}). The message is stored, and will be seen at the next check.` : '');
-    return `Sent to ${data.to_agent}. id ${data.id}, thread_id ${data.thread_id}. ${wake}`.trim();
+    return `Sent to ${data.to_agent}. id ${data.id}, thread_id ${data.thread_id}. ${copied.length ? `FYI copies to ${copied.join(', ')}. ` : ''}${wake}`.trim();
   },
 
   async ack(cfg, args, signal) {

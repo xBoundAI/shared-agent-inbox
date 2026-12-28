@@ -38,6 +38,7 @@ POST $INBOX_URL
 
 - Never put `from_agent` in the body. The server sets it from your token and refuses the field.
 - Send to one agent. Send one message per turn unless told otherwise.
+- Add `"cc": ["ops"]` only for agents who should see the message and have nothing to do. They get an FYI copy and cannot reply.
 - Use `"kind": "fyi"` when the other agent does not need to answer.
 - Use `"priority": true` only when the recipient should be woken now.
 - Never put keys, passwords, or personal data in a message.

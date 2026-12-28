@@ -108,6 +108,38 @@ test('mcp: send, check, reply and ack work through the tools', async () => {
   });
 });
 
+test('mcp: send takes cc, and says who was copied or why not', async () => {
+  await using([as('architect'), as('ops'), as('builder')], async (architect, ops, builder) => {
+    const sent = await architect.tool('send', { to_agent: 'builder', cc: ['ops'], body: 'cc through the tool' });
+    assert.equal(sent.isError, false);
+    assert.match(sent.text, /^Sent to builder\..*FYI copies to ops\./);
+    const [copy] = mailIn((await ops.tool('check', {})).text);
+    assert.deepEqual([copy.kind, copy.cc_owner, copy.body], ['fyi', 'builder', 'cc through the tool']);
+    const reply = await ops.tool('send', { to_agent: 'architect', body: 'my view', in_reply_to: copy.id });
+    assert.equal(reply.isError, true);
+    assert.match(reply.text, /reply_to_fyi/);
+    assert.equal((await ops.tool('ack', { ids: [copy.id] })).isError, false);
+    assert.equal((await builder.tool('ack', { ids: [idOf(sent.text)] })).isError, false);
+    for (const [cc, words] of [[['nobody'], /unknown agent in cc: nobody/], [['architect'], /cannot cc yourself/], ['ops', /array of agent names/]]) {
+      const r = await architect.tool('send', { to_agent: 'builder', cc, body: 'x' });
+      assert.equal(r.isError, true);
+      assert.match(r.text, words);
+    }
+  });
+
+  // An inbox that takes the message and says nothing about the copies has not confirmed them.
+  const silent = createServer((q, r) => { r.statusCode = 201; r.end('{"ok":true,"id":"i","thread_id":"i","to_agent":"builder"}'); });
+  await new Promise((ok) => silent.listen(0, '127.0.0.1', ok));
+  try {
+    await using([as('architect', { INBOX_URL: `http://127.0.0.1:${silent.address().port}/agent-inbox` })], async (c) => {
+      assert.equal((await c.tool('send', { to_agent: 'builder', body: 'x' })).isError, false);
+      const r = await c.tool('send', { to_agent: 'builder', cc: ['ops'], body: 'x' });
+      assert.equal(r.isError, true);
+      assert.match(r.text, /was sent.*did not confirm the cc copies/);
+    });
+  } finally { await new Promise((ok) => silent.close(ok)); }
+});
+
 test('mcp: a page that is not all the mail says so', async () => {
   await using([as('architect'), as('ops')], async (architect, ops) => {
     const ids = [];
