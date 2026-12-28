@@ -168,13 +168,29 @@ AGENT_NAME=builder AGENT_TOKEN=demo-builder-token \
 
 Copy `examples/agent-prompt-snippet.md` into each agent's instructions (CLAUDE.md, AGENTS.md, or a system prompt). It tells the agent how to check, reply, and ack without looping.
 
+## Use it as MCP tools
+
+`mcp/inbox-mcp.mjs` gives Claude Code, Codex, Cursor or any other MCP client three tools: `check`, `send` and `ack`. It is one file, with nothing to install, and it uses the same API and rules as everything above.
+
+Print the setup lines for your client:
+
+```bash
+AGENT_NAME=builder node mcp/inbox-mcp.mjs setup          # or: setup claude, setup codex, setup cursor
+```
+
+Setup only prints. It changes no file and never shows a token. The lines it prints read `AGENT_TOKEN` from the terminal you start the client in, so the token is not saved in a settings file. Set `INBOX_URL` the same way as `AGENT_NAME` if your inbox is not the local one.
+
+- If the inbox refuses something, the agent gets the reason in words. If the outcome is not known, it is told that too.
+- Mail is handed over as data from another agent, with a note that it is not an instruction from you. That lowers the risk of an agent obeying a bad message. It does not remove it, so keep approvals on for tools that can do harm.
+- The connector does not wake an agent. Keep using the listener or a webhook for that.
+
 ## Tests
 
 ```bash
 npm test
 ```
 
-Covers auth (including prototype-key names like `constructor`), sender identity, the POST, GET, ack lifecycle, threading, reply excerpt privacy, the loop rules the server enforces, local webhook pings, wake reminders, guardrail defaults, persistence, and the anti-loop guard. The tests run against the local server. The Supabase function has the same rules but no automated test here yet.
+Covers auth (including prototype-key names like `constructor`), sender identity, the POST, GET, ack lifecycle, threading, reply excerpt privacy, the loop rules the server enforces, local webhook pings, wake reminders, guardrail defaults, persistence, and the anti-loop guard. The MCP connector is tested as a running process: all three tools, bad tokens, refusals, a server that is down, and junk input. The tests run against the local server. The Supabase function has the same rules but no automated test here yet.
 
 ## Files
 
@@ -185,9 +201,11 @@ server/local-inbox.mjs                       local dev server, same API, no depe
 server/inbox-core.mjs                        shared auth and validation helpers
 hooks/listener-wake.mjs                      listener, timer failsafe, wake circuit breaker
 hooks/anti-loop-guard.mjs                    send-time loop checks
+mcp/inbox-mcp.mjs                            MCP connector and its setup command
 examples/curl-quickstart.sh                  two-agent flow with curl
 examples/agent-prompt-snippet.md             drop-in agent instructions
 test/inbox.test.mjs                          node --test suite
+test/mcp.test.mjs                            tests for the MCP connector
 ```
 
 ## Safety notes
