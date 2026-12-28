@@ -32,7 +32,7 @@
 //   4   fail closed: could not read the inbox
 //
 // Env:
-//   INBOX_URL              default http://127.0.0.1:8787/agent-inbox
+//   INBOX_URL              default http://127.0.0.1:8787/agent-inbox. Must be https, except on this computer
 //   AGENT_NAME             this agent's name, sent as x-agent. Must match ^[a-z0-9_-]{1,40}$
 //   AGENT_TOKEN            this agent's token
 //   WAKE_COMMAND           shell command to run when there is unread mail.
@@ -40,14 +40,16 @@
 //                          INBOX_FROM in its environment. If unset, prints a JSON wake line.
 //   POLL_SECONDS           base interval, default 30
 //   MAX_POLL_SECONDS       backoff ceiling, default 300
-//   MAX_WAKES_PER_WINDOW   default 6
+//   MAX_WAKES_PER_WINDOW   default 6. 0 means never wake
 //   WINDOW_MINUTES         default 60
 //   REMIND_MINUTES         wake again for mail still unhandled after this long, default 30
 //   STATE_FILE             default .data/listener-<agent>.json
 //   WAKE_TIMEOUT_MS        kill a WAKE_COMMAND that runs longer than this, default 120000
+// A number that is missing, not a number, or not above 0 becomes its default.
 
 import { spawnSync } from 'node:child_process';
-import { AGENT_RE } from '../server/inbox-core.mjs';
+import { AGENT_RE, webhookUrlAllowed } from '../server/inbox-core.mjs';
+import { positiveNumber } from '../server/local-inbox.mjs';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -168,7 +170,10 @@ export async function checkOnce(cfg, state) {
   return { ...d, unread: 0, code: 0 };
 }
 
-function config(env) {
+// setTimeout fires at once for anything longer, which would poll without a pause.
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+export function config(env) {
   const agent = (env.AGENT_NAME ?? '').trim().toLowerCase();
   const token = env.AGENT_TOKEN ?? '';
   if (!agent || !token) {
@@ -180,20 +185,26 @@ function config(env) {
     console.error('AGENT_NAME must match ^[a-z0-9_-]{1,40}$');
     process.exit(4);
   }
-  const wakeTimeoutMs = Number(env.WAKE_TIMEOUT_MS ?? 120000);
-  const remindMs = Number(env.REMIND_MINUTES ?? 30) * 60_000;
+  const url = env.INBOX_URL?.trim() || 'http://127.0.0.1:8787/agent-inbox';
+  // Every read carries the token and brings back the mail. The rule is the same as for webhooks.
+  if (!webhookUrlAllowed(url)) {
+    console.error('INBOX_URL must be a full https address. Plain http is allowed only for localhost, 127.0.0.1 or [::1]');
+    process.exit(4);
+  }
+  const pollMs = (raw, seconds) => Math.min(positiveNumber(raw, seconds) * 1000, MAX_TIMER_MS);
   return {
-    url: env.INBOX_URL ?? 'http://127.0.0.1:8787/agent-inbox',
+    url,
     agent,
     token,
     command: env.WAKE_COMMAND || '',
-    base: Number(env.POLL_SECONDS ?? 30) * 1000,
-    max: Number(env.MAX_POLL_SECONDS ?? 300) * 1000,
-    maxWakes: Number(env.MAX_WAKES_PER_WINDOW ?? 6),
-    windowMs: Number(env.WINDOW_MINUTES ?? 60) * 60_000,
-    remindMs: Number.isFinite(remindMs) && remindMs > 0 ? remindMs : 30 * 60_000,
+    base: pollMs(env.POLL_SECONDS, 30),
+    max: pollMs(env.MAX_POLL_SECONDS, 300),
+    maxWakes: env.MAX_WAKES_PER_WINDOW?.trim() === '0' ? 0 : positiveNumber(env.MAX_WAKES_PER_WINDOW, 6),
+    windowMs: positiveNumber(env.WINDOW_MINUTES, 60) * 60_000,
+    remindMs: positiveNumber(env.REMIND_MINUTES, 30) * 60_000,
     stateFile: resolve(env.STATE_FILE ?? `.data/listener-${agent}.json`),
-    wakeTimeoutMs: Number.isFinite(wakeTimeoutMs) && wakeTimeoutMs > 0 ? wakeTimeoutMs : 120000,
+    // Whole milliseconds: spawnSync throws on a fraction.
+    wakeTimeoutMs: Math.ceil(positiveNumber(env.WAKE_TIMEOUT_MS, 120000)),
   };
 }
 

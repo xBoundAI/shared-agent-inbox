@@ -227,6 +227,8 @@ async function wakeRecipient(to: string, messageId: string, threadId: string): P
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ agent: to, message_id: messageId, thread_id: threadId, priority: true, at: new Date().toISOString() }),
+      // Only the address in the settings was checked, so a redirect is a failed ping.
+      redirect: 'manual',
       signal: AbortSignal.timeout(5000),
     });
     await res.body?.cancel().catch(() => {});

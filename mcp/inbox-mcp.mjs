@@ -205,6 +205,7 @@ function hideToken(cfg, text) {
   return text;
 }
 
+const isName = (v) => typeof v === 'string' && v.trim() !== '';
 const notConfirmed = (what) => new Refusal(`The inbox answered, but did not confirm ${what}. Do not assume it worked.`);
 
 // --------------------------------------------------------------- tools ----
@@ -244,9 +245,9 @@ const HANDLERS = {
       method: 'POST', body: args, signal,
       unsure: 'The message may or may not have been sent. Before sending again, tell your user or look at the thread.',
     });
-    if (data.ok !== true || typeof data.id !== 'string' || !data.id.trim()) throw notConfirmed('the send');
+    if (data.ok !== true || typeof data.id !== 'string' || !data.id.trim() || !isName(data.to_agent)) throw notConfirmed('the send');
     const wanted = Array.isArray(args.cc) ? args.cc.length : 0;
-    const copied = Array.isArray(data.cc) ? data.cc.map((c) => c.to_agent) : [];
+    const copied = Array.isArray(data.cc) ? data.cc.map((c) => c?.to_agent).filter(isName) : [];
     if (copied.length !== wanted) throw new Refusal(`The message to ${data.to_agent} was sent (id ${data.id}), but the inbox did not confirm the cc copies. Do not send it again. Tell your user.`);
     const wake = {
       sent: 'The other agent was pinged.',

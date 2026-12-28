@@ -14,6 +14,13 @@ INBOX_URL="${INBOX_URL:-http://127.0.0.1:8787/agent-inbox}"
 ARCHITECT_TOKEN="${ARCHITECT_TOKEN:-demo-architect-token}"
 BUILDER_TOKEN="${BUILDER_TOKEN:-demo-builder-token}"
 
+# Every call carries a token and the mail, so plain http is only for this computer.
+LOCAL='^http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?(/|$)'
+if [[ "$INBOX_URL" != https://* && ! "$INBOX_URL" =~ $LOCAL ]]; then
+  echo "INBOX_URL must start with https://. Plain http is allowed only for localhost, 127.0.0.1 or [::1]." >&2
+  exit 1
+fi
+
 id_of() { node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const j=JSON.parse(s);console.log(j.id ?? "")})'; }
 
 echo "1. architect sends to builder"

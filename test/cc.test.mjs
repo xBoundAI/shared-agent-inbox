@@ -8,6 +8,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
 import * as nodeModule from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,11 +18,12 @@ import { MAX_CC } from '../server/inbox-core.mjs';
 const NAMES = ['architect', 'builder', 'ops', 'researcher', 'r1', 'r2', 'r3', 'r4'];
 const TOKENS = Object.fromEntries(NAMES.map((n) => [n, `test-token-${n}`]));
 const RATE = 12;
+const WEBHOOKS = {}; // set by the webhook test, empty for the rest
 
 async function localInbox() {
   const dir = mkdtempSync(join(tmpdir(), 'agent-inbox-cc-'));
   const file = join(dir, 'inbox.json');
-  const server = createInboxServer({ env: { AGENT_TOKENS: JSON.stringify(TOKENS), SEND_RATE_PER_MIN: String(RATE) }, dataFile: file });
+  const server = createInboxServer({ env: { AGENT_TOKENS: JSON.stringify(TOKENS), SEND_RATE_PER_MIN: String(RATE), ...WEBHOOKS }, dataFile: file });
   await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
   const base = `http://127.0.0.1:${server.address().port}`;
   return {
@@ -106,7 +108,7 @@ async function edgeInbox() {
     globalThis.fakeCreateClient = () => current.client;
     globalThis.Deno = {
       env: {
-        get: (k) => ({ AGENT_TOKENS: JSON.stringify(TOKENS), SEND_RATE_PER_MIN: String(RATE), SUPABASE_URL: 'x', SUPABASE_SERVICE_ROLE_KEY: 'x' })[k],
+        get: (k) => ({ AGENT_TOKENS: JSON.stringify(TOKENS), SEND_RATE_PER_MIN: String(RATE), SUPABASE_URL: 'x', SUPABASE_SERVICE_ROLE_KEY: 'x', ...WEBHOOKS })[k],
         toObject: () => ({}),
       },
       serve: (h) => { handler = h; },
@@ -156,6 +158,33 @@ function both(name, fn) {
       } finally { console.error = quiet; await box.close(); }
     });
   }
+}
+
+for (const [where, open, skip] of INBOXES) {
+  test(`webhook: a redirect is a failed ping, never followed (${where})`, { skip }, async () => {
+    const hits = [];
+    let status = 307;
+    const hook = createServer((q, r) => {
+      hits.push(`${q.method} ${q.url}`);
+      if (q.url === '/hook') r.writeHead(status, { location: '/elsewhere' });
+      r.end();
+    });
+    await new Promise((ok) => hook.listen(0, '127.0.0.1', ok));
+    WEBHOOKS.AGENT_WEBHOOK_BUILDER = `http://127.0.0.1:${hook.address().port}/hook`;
+    const box = await open();
+    try {
+      for (status of [301, 302, 303, 307, 308]) {
+        const r = await box.call('architect', 'POST', '/agent-inbox', { to_agent: 'builder', body: `ping ${status}`, priority: true });
+        assert.equal(r.status, 201);
+        assert.equal(r.data.wake, `failed_${status}`);
+      }
+    } finally {
+      delete WEBHOOKS.AGENT_WEBHOOK_BUILDER;
+      await box.close();
+      await new Promise((ok) => hook.close(ok));
+    }
+    assert.deepEqual(hits, Array(5).fill('POST /hook'));
+  });
 }
 
 /** Run fn as if this much time had passed. */

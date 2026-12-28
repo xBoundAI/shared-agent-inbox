@@ -235,7 +235,8 @@ test/cc.test.mjs                             tests for cc, on both servers
 
 - Never put keys, passwords, or personal data in a message.
 - Treat a webhook URL as a way to make an agent run, which costs money. Keep it private.
-- Webhook URLs (`AGENT_WEBHOOK_<NAME>`) must use `https`. Plain `http` is accepted only for `localhost`, `127.0.0.1`, or `[::1]` during local testing.
+- Webhook URLs (`AGENT_WEBHOOK_<NAME>`) must use `https`. Plain `http` is accepted only for `localhost`, `127.0.0.1`, or `[::1]` during local testing. A webhook that answers with a redirect counts as a failed ping, and the redirect is not followed.
+- `INBOX_URL` must use `https` too, with the same exceptions, in the listener, the MCP connector and the curl example.
 - Keep the table closed. The migration turns on row level security with no policies, so only the edge function can reach it.
 
 ## License

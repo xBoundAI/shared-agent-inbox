@@ -140,6 +140,30 @@ test('mcp: send takes cc, and says who was copied or why not', async () => {
   } finally { await new Promise((ok) => silent.close(ok)); }
 });
 
+test('mcp: a send counts only when the inbox names who it went to', async () => {
+  let answer;
+  const odd = createServer((q, r) => { r.statusCode = 201; r.end(JSON.stringify({ ok: true, id: 'i', thread_id: 'i', to_agent: 'builder', ...answer })); });
+  await new Promise((ok) => odd.listen(0, '127.0.0.1', ok));
+  try {
+    await using([as('architect', { INBOX_URL: `http://127.0.0.1:${odd.address().port}/agent-inbox` })], async (c) => {
+      for (const to_agent of [null, 7, '', ['builder'], { name: 'builder' }]) {
+        answer = { to_agent };
+        const r = await c.tool('send', { to_agent: 'builder', body: 'x' });
+        assert.equal(r.isError, true, JSON.stringify(to_agent));
+        assert.match(r.text, /did not confirm the send/);
+      }
+      for (const copy of [null, {}, { to_agent: 7 }, 'ops']) {
+        answer = { cc: [copy] };
+        const r = await c.tool('send', { to_agent: 'builder', cc: ['ops'], body: 'x' });
+        assert.equal(r.isError, true, JSON.stringify(copy));
+        assert.match(r.text, /was sent.*did not confirm the cc copies/);
+      }
+      answer = { cc: [{ to_agent: 'ops' }] };
+      assert.match((await c.tool('send', { to_agent: 'builder', cc: ['ops'], body: 'x' })).text, /^Sent to builder.*FYI copies to ops/);
+    });
+  } finally { await new Promise((ok) => odd.close(ok)); }
+});
+
 test('mcp: a page that is not all the mail says so', async () => {
   await using([as('architect'), as('ops')], async (architect, ops) => {
     const ids = [];

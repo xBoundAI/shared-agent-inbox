@@ -1,11 +1,11 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInboxServer } from '../server/local-inbox.mjs';
 import { checkSend } from '../hooks/anti-loop-guard.mjs';
-import { checkOnce, decide, nextDelay } from '../hooks/listener-wake.mjs';
+import { checkOnce, config, decide, nextDelay } from '../hooks/listener-wake.mjs';
 
 const TOKENS = {
   architect: 'test-token-architect',
@@ -457,6 +457,55 @@ test('local webhook: pings on priority only, carries no text, refuses plain http
   assert.equal(pings.length, 1);
   assert.equal(JSON.parse(pings[0]).agent, 'builder');
   assert.ok(!pings[0].includes('secret words'));
+});
+
+test('listener: plain http is refused, except on this computer', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const run = (url) => spawnSync(process.execPath, ['hooks/listener-wake.mjs', '--once'], {
+    env: { ...process.env, AGENT_NAME: 'builder', AGENT_TOKEN: 'x', INBOX_URL: url, STATE_FILE: join(dir, 'url-state.json') },
+    encoding: 'utf8',
+    cwd: new URL('..', import.meta.url),
+  });
+  for (const bad of ['http://inbox.example.test/agent-inbox', 'http://localhost.example.test/', 'not a url']) {
+    const r = run(bad);
+    assert.equal(r.status, 4, bad);
+    assert.match(r.stderr, /INBOX_URL must be a full https address/, bad);
+  }
+  // Allowed, so it gets as far as trying, and nothing answers there.
+  for (const good of ['http://127.0.0.1:9/', 'http://localhost:9/', 'https://127.0.0.1:9/']) assert.match(run(good).stderr, /could not read the inbox/, good);
+});
+
+test('curl example: plain http is refused before any call, except on this computer', async (t) => {
+  const { spawnSync } = await import('node:child_process');
+  const bash = (args, env) => spawnSync('bash', args, { env: { ...process.env, ...env }, encoding: 'utf8', cwd: new URL('..', import.meta.url) });
+  if (bash(['-c', 'command -v curl >&2 && echo "$PROBE"'], { PROBE: 'yes' }).stdout?.trim() !== 'yes') { t.skip('no bash with curl here'); return; }
+  const script = readFileSync(new URL('../examples/curl-quickstart.sh', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  const run = (url) => bash(['-c', script], { INBOX_URL: url });
+  for (const bad of ['http://inbox.example.test/', 'http://localhost.example.test/', 'http://localhost:9@example.test/', 'example.test']) {
+    const r = run(bad);
+    assert.equal(r.status, 1, bad);
+    assert.match(r.stderr, /INBOX_URL must start with https/, bad);
+    assert.equal(r.stdout, '', bad);
+  }
+  for (const good of ['http://127.0.0.1:9/', 'http://localhost:9', 'http://[::1]:9/', 'https://127.0.0.1:9/']) assert.match(run(good).stdout, /^1\. architect sends/, good);
+});
+
+test('listener: a bad number becomes its default', () => {
+  const NUMBERS = {
+    POLL_SECONDS: ['base', 30_000], MAX_POLL_SECONDS: ['max', 300_000], MAX_WAKES_PER_WINDOW: ['maxWakes', 6],
+    WINDOW_MINUTES: ['windowMs', 3_600_000], REMIND_MINUTES: ['remindMs', 1_800_000], WAKE_TIMEOUT_MS: ['wakeTimeoutMs', 120_000],
+  };
+  const read = (env) => config({ AGENT_NAME: 'builder', AGENT_TOKEN: 'x', ...env });
+  for (const [name, [key, fallback]] of Object.entries(NUMBERS)) {
+    for (const bad of [undefined, '', ' ', 'soon', '30s', '-5', 'NaN', 'Infinity']) assert.equal(read({ [name]: bad })[key], fallback, `${name}=${bad}`);
+    if (name !== 'MAX_WAKES_PER_WINDOW') assert.equal(read({ [name]: '0' })[key], fallback, `${name}=0`);
+    assert.ok(read({ [name]: '7' })[key] !== fallback, `${name}=7 is used`);
+  }
+  // Never wake is a choice, and the safe one. It must not turn into six wakes.
+  assert.equal(read({ MAX_WAKES_PER_WINDOW: '0' }).maxWakes, 0);
+  // A longer timer would fire at once, over and over.
+  assert.equal(read({ POLL_SECONDS: '99999999' }).base, 2 ** 31 - 1);
+  assert.equal(read({ WAKE_TIMEOUT_MS: '1500.5' }).wakeTimeoutMs, 1501);
 });
 
 test('listener: one unfinished message does not use up the wakes new mail needs', async () => {
