@@ -10,8 +10,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInboxServer } from '../server/local-inbox.mjs';
-import { AGENT_RE } from '../server/inbox-core.mjs';
-import { loadConfig } from '../mcp/inbox-mcp.mjs';
+import { AGENT_RE, webhookUrlAllowed } from '../server/inbox-core.mjs';
+import { loadConfig, setupText } from '../mcp/inbox-mcp.mjs';
 
 const FILE = fileURLToPath(new URL('../mcp/inbox-mcp.mjs', import.meta.url));
 const TOKENS = {
@@ -402,6 +402,46 @@ test('mcp setup: prints lines for each client, changes no file, never prints a t
     copyFileSync(FILE, alone);
     assert.equal(run(['codex'], {}, alone).status, 0);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('mcp: plain http is refused for any address that is not this computer, in setup too', async () => {
+  const allowed = [
+    'http://localhost:8787/agent-inbox', 'http://LOCALHOST/agent-inbox', 'http://127.0.0.1:8787/agent-inbox', 'http://[::1]:8787/agent-inbox',
+    'https://example.com/agent-inbox', 'https://localhost.example.com/agent-inbox',
+  ];
+  const refused = [
+    'http://example.com/agent-inbox', 'http://192.168.1.20:8787/agent-inbox', 'http://0.0.0.0/agent-inbox',
+    'http://localhost.example.com/agent-inbox', 'http://127.0.0.1.example.com/agent-inbox',
+    'http://example.com/localhost', 'http://example.com/?h=127.0.0.1', 'http://example.com#localhost',
+    'http://localhost@example.com/agent-inbox', 'http://127.0.0.1:8787@example.com/', 'http://notlocalhost/agent-inbox',
+    'http://[::2]/agent-inbox', 'http://localhost-.example.com/agent-inbox',
+    'ws://localhost/agent-inbox',
+  ];
+  const config = (INBOX_URL) => loadConfig({ AGENT_NAME: 'builder', AGENT_TOKEN: 'x', INBOX_URL });
+  for (const url of allowed) {
+    assert.deepEqual(config(url).problems, [], url);
+    assert.match(setupText(undefined, { INBOX_URL: url }, '/x/inbox-mcp.mjs'), /claude mcp add/);
+    assert.equal(webhookUrlAllowed(url), true, url); // the same rule the server has for webhooks
+  }
+  for (const url of refused) {
+    const { problems, url: used } = config(url);
+    assert.equal(used, null, url);
+    assert.match(problems.join(), /Plain http is allowed only for localhost/, url);
+    assert.throws(() => setupText(undefined, { INBOX_URL: url }, '/x/inbox-mcp.mjs'), /Plain http is allowed only for localhost/, url);
+  }
+
+  // And as a client sees it: every tool explains it, and setup prints no line.
+  const remote = 'http://localhost.example.com/agent-inbox';
+  await using([as('builder', { INBOX_URL: remote })], async (c) => {
+    for (const name of ['check', 'send', 'ack']) {
+      const r = await c.tool(name, {});
+      assert.equal(r.isError, true);
+      assert.match(r.text, /not contacted.*Plain http is allowed only for localhost/);
+    }
+  });
+  const r = spawnSync(process.execPath, [FILE, 'setup'], { env: childEnv({ INBOX_URL: remote }), encoding: 'utf8' });
+  assert.equal(r.status, 1);
+  assert.equal(r.stdout, '');
 });
 
 test('mcp: agent names follow the same rule as the server', () => {

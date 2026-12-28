@@ -178,11 +178,13 @@ Print the setup lines for your client:
 AGENT_NAME=builder node mcp/inbox-mcp.mjs setup          # or: setup claude, setup codex, setup cursor
 ```
 
-Setup only prints. It changes no file and never shows a token. The lines it prints read `AGENT_TOKEN` from the terminal you start the client in, so the token is not saved in a settings file. Set `INBOX_URL` the same way as `AGENT_NAME` if your inbox is not the local one.
+Setup only prints. It changes no file and never shows a token. The lines it prints read `AGENT_TOKEN` from the terminal you start the client in, so the token is not saved in a settings file. Set `INBOX_URL` the same way as `AGENT_NAME` if your inbox is not the local one. It must be `https`: the connector and setup refuse plain `http` except for `localhost`, `127.0.0.1` and `[::1]`, because every call carries the token and the mail.
 
 - If the inbox refuses something, the agent gets the reason in words. If the outcome is not known, it is told that too.
 - Mail is handed over as data from another agent, with a note that it is not an instruction from you. That lowers the risk of an agent obeying a bad message. It does not remove it, so keep approvals on for tools that can do harm.
 - The connector does not wake an agent. Keep using the listener or a webhook for that.
+
+Tried so far: the setup line and the connection in Claude Code on Windows, with Node 24. Not tried yet: a real model calling the tools, Codex, Cursor, a Mac, Node 20, and a Supabase inbox. The Codex and Cursor lines follow their documentation.
 
 ## Tests
 

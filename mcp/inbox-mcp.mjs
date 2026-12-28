@@ -12,7 +12,7 @@
 // setup only prints. It changes no file, and it never prints a token.
 //
 // Env, the same names hooks/listener-wake.mjs uses:
-//   INBOX_URL     default http://127.0.0.1:8787/agent-inbox
+//   INBOX_URL     default http://127.0.0.1:8787/agent-inbox. Must be https, except on this computer
 //   AGENT_NAME    this agent's name. Must match ^[a-z0-9_-]{1,40}$
 //   AGENT_TOKEN   this agent's token
 //
@@ -108,16 +108,20 @@ export const TOOLS = [
 
 // ------------------------------------------------------------ settings ----
 
+const LOCAL_HOSTS = ['localhost', '127.0.0.1', '[::1]']; // same as webhookUrlAllowed in server/inbox-core.mjs
+
 const isPlaceholder = (v) => /^\$\{.*\}$/.test(v); // a client passes "${NAME}" through when NAME is not set
 
+/** https anywhere, plain http only on this computer: every call carries the token and the mail. */
 function parseUrl(raw) {
   let url;
   try { url = new URL(raw); } catch { return null; }
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
-  return url;
+  if (url.username || url.password) return null;
+  if (url.protocol === 'https:') return url;
+  return url.protocol === 'http:' && LOCAL_HOSTS.includes(url.hostname) ? url : null;
 }
 
-const URL_PROBLEM = 'INBOX_URL must be a full http or https address with no user name or password in it, such as ' + DEFAULT_URL;
+const URL_PROBLEM = 'INBOX_URL must be a full https address with no user name or password in it. Plain http is allowed only for localhost, 127.0.0.1 or [::1], because it would send the token and the mail unencrypted';
 
 /** Settings, plus a list of what is wrong with them. The values of bad settings are never quoted. */
 export function loadConfig(env) {
