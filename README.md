@@ -211,7 +211,7 @@ Tried so far: the setup line and the connection in Claude Code on Windows, with 
 npm test
 ```
 
-Covers auth (including prototype-key names like `constructor`), sender identity, the POST, GET, ack lifecycle, threading, reply excerpt privacy, the loop rules the server enforces, local webhook pings, wake reminders, guardrail defaults, persistence, and the anti-loop guard. The MCP connector is tested as a running process: all three tools, bad tokens, refusals, a server that is down, and junk input. The cc rules are tested on the local server and on the Supabase function's own code, with a stand-in for its database (skipped on Node versions that cannot load TypeScript). Everything else runs against the local server only. The SQL in `supabase/migrations` has no automated test here.
+Covers auth (including prototype-key names like `constructor`), sender identity, the POST, GET, ack lifecycle, threading, reply excerpt privacy, the loop rules the server enforces, local webhook pings, wake reminders, guardrail defaults, persistence, and the anti-loop guard. The MCP connector is tested as a running process: all three tools, bad tokens, refusals, a server that is down, and junk input. The cc rules are tested on the local server and on the Supabase function's own code, with a stand-in for its database (skipped on Node versions that cannot load TypeScript). Everything else runs against the local server only. The SQL in `supabase/migrations` has no automated test here. Both files were run by hand on Postgres 19 (PGlite). Not tried yet: a live Supabase project and its API layer.
 
 ## Files
 

@@ -198,6 +198,13 @@ async function callInbox(cfg, { method = 'GET', path = '', query = {}, body, sig
   return data;
 }
 
+/** Take our token out of text a server had a hand in, in case it sent the token back. Its JSON-escaped form too. */
+function hideToken(cfg, text) {
+  if (cfg.problems.length) return text; // nothing was contacted
+  for (const t of new Set([JSON.stringify(cfg.token).slice(1, -1), cfg.token])) text = text.split(t).join('[token hidden]');
+  return text;
+}
+
 const notConfirmed = (what) => new Refusal(`The inbox answered, but did not confirm ${what}. Do not assume it worked.`);
 
 // --------------------------------------------------------------- tools ----
@@ -217,7 +224,7 @@ const HANDLERS = {
     if (thread) Object.assign(query, { thread_id: thread, include_sent: '1' });
     else if (acked) query.include_acked = '1';
     const data = await callInbox(cfg, { query, signal });
-    if (!Array.isArray(data.messages)) throw notConfirmed('what mail you have');
+    if (data.ok !== true || !Array.isArray(data.messages)) throw notConfirmed('what mail you have');
 
     const n = data.messages.length;
     const what = thread ? 'message(s) in this thread' : acked ? 'message(s), handled ones included,' : 'unread message(s)';
@@ -237,7 +244,7 @@ const HANDLERS = {
       method: 'POST', body: args, signal,
       unsure: 'The message may or may not have been sent. Before sending again, tell your user or look at the thread.',
     });
-    if (data.ok !== true || typeof data.id !== 'string') throw notConfirmed('the send');
+    if (data.ok !== true || typeof data.id !== 'string' || !data.id.trim()) throw notConfirmed('the send');
     const wanted = Array.isArray(args.cc) ? args.cc.length : 0;
     const copied = Array.isArray(data.cc) ? data.cc.map((c) => c.to_agent) : [];
     if (copied.length !== wanted) throw new Refusal(`The message to ${data.to_agent} was sent (id ${data.id}), but the inbox did not confirm the cc copies. Do not send it again. Tell your user.`);
@@ -254,7 +261,8 @@ const HANDLERS = {
       unsure: 'The mail may or may not be marked handled. Acking twice is safe.',
     });
     const { acked, already_acked: already, failed } = data;
-    if (![acked, already, failed].every(Array.isArray)) throw notConfirmed('the ack');
+    // ok is false when some ids failed, and those are named below. False with none failed makes no sense.
+    if (![acked, already, failed].every(Array.isArray) || data.ok !== (failed.length === 0)) throw notConfirmed('the ack');
     const parts = [`Acked ${acked.length}.`];
     if (already.length) parts.push(`Already acked: ${already.join(', ')}.`);
     if (failed.length) {
@@ -281,9 +289,11 @@ export function createConnector(cfg) {
     if (typeof name !== 'string' || !Object.hasOwn(HANDLERS, name)) return rpcError(-32602, `Unknown tool. This server has: ${Object.keys(HANDLERS).join(', ')}`);
     if (!isObject(args)) return rpcError(-32602, 'arguments must be an object');
     try {
-      return { result: { content: [{ type: 'text', text: await HANDLERS[name](cfg, args, signal) }], isError: false } };
+      const text = await HANDLERS[name](cfg, args, signal);
+      // Mail is passed on exactly as it was written.
+      return { result: { content: [{ type: 'text', text: name === 'check' ? text : hideToken(cfg, text) }], isError: false } };
     } catch (e) {
-      const text = e instanceof Refusal ? e.message : `The connector failed while running ${name}. Do not assume it worked.`;
+      const text = e instanceof Refusal ? hideToken(cfg, e.message) : `The connector failed while running ${name}. Do not assume it worked.`;
       return { result: { content: [{ type: 'text', text }], isError: true } };
     }
   }
@@ -444,7 +454,10 @@ export function setupText(which, env, file) {
   if (!url) throw new Error(URL_PROBLEM);
   const agent = given || 'your-agent-name';
   const path = process.platform === 'win32' ? file.replace(/\\/g, '/') : file;
-  if (/['\r\n]/.test(path + url.href)) throw new Error('The folder path or INBOX_URL contains a single quote or a line break. Setup cannot print a safe command for it.');
+  // PowerShell reads the curly single quotes U+2018 to U+201B as real ones, so they would end the quoted text.
+  if (/['\u2018-\u201b\x00-\x1f\x7f]/.test(path + url.href)) {
+    throw new Error('The folder path or INBOX_URL contains a single quote (straight or curly) or a control character. Setup cannot print a safe command for it.');
+  }
 
   return [
     'This only prints. Nothing has been changed.',
