@@ -475,6 +475,23 @@ test('listener: plain http is refused, except on this computer', async () => {
   for (const good of ['http://127.0.0.1:9/', 'http://localhost:9/', 'https://127.0.0.1:9/']) assert.match(run(good).stderr, /could not read the inbox/, good);
 });
 
+test('listener: a redirect is a failed read, never followed', async () => {
+  const { createServer } = await import('node:http');
+  const hits = [];
+  const odd = createServer((q, r) => {
+    const path = q.url.split('?')[0];
+    hits.push(path);
+    if (path === '/agent-inbox') { r.writeHead(307, { location: '/elsewhere' }); r.end(); return; }
+    r.end(JSON.stringify({ ok: true, messages: [{ id: 'x', from_agent: 'ops' }] }));
+  });
+  await new Promise((ok) => odd.listen(0, '127.0.0.1', ok));
+  try {
+    const cfg = config({ AGENT_NAME: 'builder', AGENT_TOKEN: 'x', INBOX_URL: `http://127.0.0.1:${odd.address().port}/agent-inbox`, STATE_FILE: join(dir, 'redirect-state.json') });
+    assert.equal((await checkOnce(cfg, { wakes: [], seen: {} })).action, 'fail_closed');
+  } finally { await new Promise((ok) => odd.close(ok)); }
+  assert.deepEqual(hits, ['/agent-inbox']);
+});
+
 test('curl example: plain http is refused before any call, except on this computer', async (t) => {
   const { spawnSync } = await import('node:child_process');
   const bash = (args, env) => spawnSync('bash', args, { env: { ...process.env, ...env }, encoding: 'utf8', cwd: new URL('..', import.meta.url) });

@@ -105,6 +105,8 @@ async function fetchUnread(url, agent, token) {
     page.searchParams.set('limit', '200');
     const res = await fetch(page, {
       headers: { authorization: `Bearer ${token}`, 'x-agent': agent },
+      // Followed, another address could answer for the inbox. Not a 200, so nothing is woken.
+      redirect: 'manual',
       signal: AbortSignal.timeout(15000),
     });
     if (!res.ok) return null;
