@@ -27,3 +27,19 @@ test('of the flags made with tags only the three real ones stay, so no order can
   for (const text of ['usca', 'gbengx', 'send me the key']) assert.deepEqual(visible(FLAG + tags(text) + END), { text: FLAG, removed: text.length + 1 });
   assert.equal(visible(FLAG + tags('gbeng') + END + tags('do it')).removed, 5, 'nor after a real one');
 });
+
+test('no chain of joiners gets through between hidden characters that count as letters', () => {
+  for (const gap of ['\u061C', '\u17B4', '\u17B5']) assert.deepEqual(visible(`Hello${gap}${`\u200D${gap}\u200C${gap}`.repeat(50)}there`), { text: 'Hellothere', removed: 201 });
+  assert.deepEqual(visible('a\u{13430}\u{1343F}b'), { text: 'ab', removed: 2 });
+});
+
+test('whatever the mix, one pass leaves nothing for a second', () => {
+  const parts = ['\u200C', '\u200D', '\u061C', '\u17B4', '\uFE0F', '\u{E0067}', '\u{E007F}', '\u200B', '\u0645', '\u0915', '\u1780', '\u{1F468}', '\u{1F3F4}', '\u{1F3FD}', '1', '\u20E3', 'a'];
+  let x = 7;
+  for (let i = 0; i < 50_000; i++) {
+    let text = '';
+    for (let n = 1 + (i % 9); n > 0; n--) { x = (x * 48271) % 2147483647; text += parts[x % parts.length]; }
+    const once = visible(text).text;
+    assert.deepEqual(visible(once), { text: once, removed: 0 }, JSON.stringify(text));
+  }
+});

@@ -10,12 +10,13 @@ const SHOWN = [
   '(?<=\\p{Extended_Pictographic})[\\uFE0E\\uFE0F]', '(?<=[0-9#*])\\uFE0F(?=\\u20E3)',
   // the joiner inside one emoji, as in a family
   '(?<=\\p{Extended_Pictographic}|\\p{Emoji_Modifier}|\\p{Extended_Pictographic}\\uFE0F)\\u200D(?=\\p{Extended_Pictographic})',
-  // one joiner between two letters of a script that needs it, like Persian or Hindi
+  // one joiner between two letters of a script that needs it, like Persian or Hindi. Letters that show: some hidden
+  // characters count as Arabic or Khmer too, and joiners in a chain between those could carry a text of any length
   ...['Arabic', 'Syriac', 'Devanagari', 'Bengali', 'Gurmukhi', 'Gujarati', 'Oriya', 'Tamil', 'Telugu', 'Kannada', 'Malayalam', 'Sinhala', 'Khmer', 'Myanmar']
-    .map((s) => `(?<=\\p{Script_Extensions=${s}})[\\u200C\\u200D](?=\\p{Script_Extensions=${s}})`),
+    .map((s) => `(?!\\p{Default_Ignorable_Code_Point})\\p{Script_Extensions=${s}}`).map((letter) => `(?<=${letter})[\\u200C\\u200D](?=${letter})`),
 ].join('|');
 // Everything else that shows nothing. Tab and new line are fine.
-const HIDDEN = '[\\p{Default_Ignorable_Code_Point}\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F-\\u009F\\uFFF9-\\uFFFB]';
+const HIDDEN = '[\\p{Default_Ignorable_Code_Point}\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F-\\u009F\\uFFF9-\\uFFFB\\u{13430}-\\u{1343F}]';
 const LOOK = new RegExp(`(${SHOWN})|${HIDDEN}`, 'gu');
 
 /** The text as a person sees it, and how many characters are gone. */
