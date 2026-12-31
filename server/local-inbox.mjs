@@ -29,6 +29,7 @@ import {
   BODY_MAX, CC_RETRY_MS, DEFAULT_LIMIT, MAX_ACK_IDS, MAX_LIMIT, SEND_FIELDS, SUBJECT_MAX, UUID_RE,
   authenticate, depthOf, loadTokens, normalizeBody, publicMessage, readCc, replyRefusal, unknownFields, webhookUrlAllowed,
 } from './inbox-core.mjs';
+import { visibleMessage } from '../supabase/functions/agent-inbox/hidden.mjs';
 
 /** A positive finite number from the environment, or the default when missing or invalid. */
 export function positiveNumber(raw, fallback) {
@@ -168,7 +169,7 @@ export function createInboxServer(options = {}) {
             const parent = found && (found.from_agent === agent || found.to_agent === agent) ? found : null;
             out.answers = parent ? { subject: parent.subject, excerpt: parent.body.slice(0, 200) } : null;
           }
-          return out;
+          return visibleMessage(out);
         });
         json(res, 200, {
           ok: true, agent, count: page.length, limit,

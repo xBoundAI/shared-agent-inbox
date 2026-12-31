@@ -291,7 +291,7 @@ export function createConnector(cfg) {
     if (!isObject(args)) return rpcError(-32602, 'arguments must be an object');
     try {
       const text = await HANDLERS[name](cfg, args, signal);
-      // Mail is passed on exactly as it was written.
+      // Mail is passed on exactly as the inbox gave it. The inbox takes out hidden characters and says so.
       return { result: { content: [{ type: 'text', text: name === 'check' ? text : hideToken(cfg, text) }], isError: false } };
     } catch (e) {
       const text = e instanceof Refusal ? hideToken(cfg, e.message) : `The connector failed while running ${name}. Do not assume it worked.`;

@@ -18,6 +18,7 @@
 // SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are provided by the platform.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.121.0';
+import { visibleMessage } from './hidden.mjs';
 
 const AGENT_RE = /^[a-z0-9_-]{1,40}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -295,9 +296,9 @@ Deno.serve(async (req) => {
       }
     }
     const messages = page.map((m) => {
-      if (!m.in_reply_to) return m;
+      if (!m.in_reply_to) return visibleMessage(m);
       const p = parents.get(m.in_reply_to);
-      return { ...m, answers: p ? { subject: p.subject, excerpt: p.body.slice(0, 200) } : null };
+      return visibleMessage({ ...m, answers: p ? { subject: p.subject, excerpt: p.body.slice(0, 200) } : null });
     });
 
     return json({
